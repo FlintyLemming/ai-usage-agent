@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.0). Leave empty when triggered from a tag."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.version }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if [ -z "$VERSION" ]; then
+            echo "Could not resolve version" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build & Package (6 targets)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            PLATFORM="${GOOS}-${GOARCH}"
+            STAGE="$(mktemp -d)"
+            if [ "$GOOS" = "windows" ]; then
+              BIN="ai-usage-reporter.exe"
+            else
+              BIN="ai-usage-reporter"
+            fi
+
+            echo "Building ai-usage-reporter ${VERSION} for ${PLATFORM}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
+              -trimpath \
+              -ldflags="-s -w -X github.com/FlintyLemming/ai-usage-agent/internal/version.Version=${VERSION}" \
+              -o "${STAGE}/${BIN}" \
+              ./cmd/ai-usage-reporter
+
+            if [ "$GOOS" = "windows" ]; then
+              (cd "$STAGE" && zip -q "${GITHUB_WORKSPACE}/dist/ai-usage-reporter_${VERSION}_${PLATFORM}.zip" "$BIN")
+            else
+              tar -C "$STAGE" -czf "dist/ai-usage-reporter_${VERSION}_${PLATFORM}.tar.gz" "$BIN"
+            fi
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum ai-usage-reporter_* > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-usage-reporter-${{ steps.ver.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.version != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/ai-usage-reporter_*.tar.gz
+            dist/ai-usage-reporter_*.zip
+            dist/checksums.txt

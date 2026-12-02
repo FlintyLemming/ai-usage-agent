@@ -1,69 +1,111 @@
 # ai-usage-reporter
 
-零依赖的 Python ≥3.10 CLI，把 `tokscale graph` 统计出的每日每模型 token 用量上报到
-[ai-plan-insight](../ai-plan-insight) 面板。以系统原生定时器运行：macOS 用
-launchd，Linux 用 systemd 用户单元。
+零外部依赖的 Go (`CGO_ENABLED=0`) 单二进制 CLI，将 `tokscale graph` 统计的每日每模型 token 用量上报到 [ai-plan-insight](https://github.com/FlintyLemming/ai-plan-insight) 面板。支持平台一键脚本安装、托管版 `tokscale` 零 Node.js 运行时、服务端驱动的自动更新与失败自动回滚。
 
-## 工作原理
+## 支持平台
 
-每个 `run` 周期：
+- `darwin-arm64`, `darwin-amd64` (macOS — `launchd`)
+- `linux-amd64`, `linux-arm64` (Linux — `systemd --user`)
+- `windows-amd64`, `windows-arm64` (Windows — Task Scheduler)
 
-1. 调用 `npx tokscale@latest graph --since <本机今天 - lookback_days>`（npx 按需拉取/缓存
-   tokscale，无需预装）。**tokscale 按机器自身的本地时区分桶，且忽略 `TZ` 环境变量**，
-   没有任何命令行开关可以改这一点，所以 reporter 的日期口径一律跟随本机本地日：
-   `--since` 和 `reported_at` 都用本地日期算。要让某台设备按别的时区统计，只能改这台
-   设备的系统时区。
-2. 把 `contributions[].clients[]` 摊平成 insight 的 `points[]`，转发全部五类
-   token（input、output、cache_read、cache_write、reasoning），同一天同模型跨
-   client 的记录按每类 token 求和合并。这样面板的总 token 与 tokscale 的
-   `totalTokens` 完全一致（五类互斥相加）。
-3. 将 `{"source_id","source_label","reported_at","points"}` POST 到
-   `{insight_url}/api/usage/report`（配置了 `auth_token` 时附带 `Authorization: Bearer <auth_token>`）。
-   ai-plan-insight 对 payload 覆盖到的每个未封板日期做整天替换（先删后插），
-   重复运行不会重复计数；一旦服务端收到 `reported_at` 晚于 D 的上报，该
-   source 的 D 日即封板，之后本地历史数据被清理或重写也不会再影响面板
-   （封板按 source 隔离，不影响其他设备上报同一天）。因为 `reported_at` 用的是本机本地日，
-   封板恰好发生在本地午夜——当天数据在本地这一天走完之前不会被冻住。
-4. POST 失败（insight 不可达 / 非 2xx）时，把本次 payload 存到
-   `~/.local/state/ai-usage-reporter/pending.json`（单文件——每次 payload 都是
-   全窗口快照，只保留最新一份失败的即可），下次运行时先重放它再发送新快照。
+## 一键安装（推荐）
 
-## 安装
+在 `ai-plan-insight` 管理后台生成短期注册令牌，在目标设备粘贴执行：
 
-前置：机器上需有 Node.js（自带 `npx`）；reporter 通过 `npx tokscale@latest` 按需拉取
-tokscale，无需预装。
+- **macOS / Linux**:
+  ```bash
+  curl -fsSL https://<insight-host>/agent/install.sh | bash -s -- --enroll <token>
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  & ([scriptblock]::Create((irm 'https://<insight-host>/agent/install.ps1'))) -Enroll '<token>'
+  ```
 
-    pip install -e .[dev]
-    ai-usage-reporter install
-    # → 生成 ~/.config/ai-usage-reporter/config.json（source_id 预填为 "<hostname>"）
-    #   以及 launchd plist（macOS）或 systemd 用户单元（Linux）。
-    # 编辑配置确认 `source_id` 后启用：
-    #   macOS:  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai-usage-reporter.plist
-    #   Linux:  systemctl --user enable --now ai-usage-reporter.timer
+安装脚本会自动下载并校验 `ai-usage-reporter` 与对应平台的独立 `tokscale` 二进制，无需预先安装 Python 或 Node.js。
 
-注意：`source_id` 是设备在面板中的身份，多台设备必须互不相同，且设定后不要更改
-（改名等于新设备，历史会分叉）。
+## 手动构建与安装
 
-## 运行 / 状态 / 卸载
+前置：Go 1.23+（标准库零第三方依赖）。
 
-    ai-usage-reporter run       # 执行一次采集上报（成功退出码 0）
-    ai-usage-reporter status    # 查看上次运行结果、pending 状态等
-    ai-usage-reporter uninstall # 移除定时器单元（保留配置与状态）
+```bash
+CGO_ENABLED=0 go build \
+  -ldflags "-s -w -X github.com/FlintyLemming/ai-usage-agent/internal/version.Version=0.1.0" \
+  -o ai-usage-reporter \
+  ./cmd/ai-usage-reporter
+```
+
+### 常用命令
+
+```bash
+# 通过注册令牌配置并激活系统定时器
+ai-usage-reporter install --enroll <token> --server-url https://<insight-host> --activate
+
+# 或直接通过参数非交互配置
+ai-usage-reporter install \
+  --insight-url https://<insight-host> \
+  --source-id my-laptop \
+  --source-label "My Laptop" \
+  --auth-token <secret> \
+  --activate
+
+# 执行一次采集与上报（成功退出码 0）
+ai-usage-reporter run [--config PATH]
+
+# 查看当前版本、tokscale 路径/版本、配置与最近运行状态
+ai-usage-reporter status [--config PATH]
+
+# 手动检查或更新 agent 与托管版 tokscale
+ai-usage-reporter update --check
+ai-usage-reporter update [--force] [--agent-only | --tokscale-only] [--manifest-url URL]
+
+# 查看版本号与平台
+ai-usage-reporter version
+ai-usage-reporter --version
+
+# 卸载定时器（加 --purge 同时清理配置、状态与托管二进制）
+ai-usage-reporter uninstall [--purge]
+```
+
+`--config` 参数支持放在子命令之前或之后（例如 `ai-usage-reporter --config /path/config.json run` 或 `ai-usage-reporter run --config /path/config.json`）。
+
+## 工作原理与路径布局
+
+- **配置文件**: `$XDG_CONFIG_HOME/ai-usage-reporter/config.json`（默认 `~/.config/ai-usage-reporter/config.json`，权限 `0600`）
+- **状态目录**: `$XDG_STATE_HOME/ai-usage-reporter`（默认 `~/.local/state/ai-usage-reporter`，包含 `state.json`、`pending.json`、`update.lock`、日志等）
+- **托管二进制目录**: `$XDG_DATA_HOME/ai-usage-reporter`（Unix 默认 `~/.local/share/ai-usage-reporter`，Windows 默认 `%LOCALAPPDATA%\ai-usage-reporter`，可通过 `config.json` 中的 `data_dir` 覆盖）：
+  - `versions/agent-<ver>/ai-usage-reporter[.exe]`
+  - `versions/tokscale-<ver>/bin/tokscale[.exe]`（含同目录依赖库如 `libFoundationModels.dylib`）
+  - Unix 符号链接 `current` / `tokscale-current`；Windows 指针文件 `current.txt` / `tokscale-current.txt`
+
+### `tokscale` 解析顺序
+
+1. 若 `config.json` 显式设置了非空且非 `"npx"` 的 `tokscale_bin`，使用 `[tokscale_bin, ...tokscale_args, "--since", YYYY-MM-DD]`。
+2. 否则若存在托管版 `<data_dir>/tokscale-current/bin/tokscale[.exe]`，直接调用 `[managed_bin, "graph", "--since", YYYY-MM-DD]`。
+3. 否则回退到 `npx tokscale@latest graph --since YYYY-MM-DD`（自动设置 `npm_config_yes=true`）。
+
+### 自更新与回滚
+
+- 每次 `run` 上报成功后，若服务端响应包含 `update` 指令且 `auto_update` 为 `true`，会获取 `manifest.json`，校验 SHA-256 / SHA-512（缺失校验和则拒绝安装），解压后执行 `--version` 冒烟测试，再原子切换版本指针。
+- 自动更新过程中的任何错误都不会影响 `run` 的 `0` 退出码，并记录指数退避。
+- 若新版本在首次成功运行前连续失败 3 次，自动将指针回滚到上一版本。
 
 ## 退出码
 
 | 退出码 | 含义 |
 |---|---|
 | 0 | 成功（包括 contributions 为空） |
-| 2 | 配置校验失败 |
-| 3 | npx 缺失（未安装 Node.js）/ 不可执行 |
-| 4 | tokscale 非零退出 |
-| 5 | tokscale 输出不是合法 JSON |
-| 6 | insight 不可达（连接拒绝 / 超时） |
-| 7 | insight 返回非 2xx |
+| 2 | 配置校验失败或参数错误 |
+| 3 | `tokscale` / `npx` 缺失或不可执行 |
+| 4 | `tokscale` 非零退出或超时（240s） |
+| 5 | `tokscale` 输出不是合法 JSON |
+| 6 | `ai-plan-insight` 不可达或超时 |
+| 7 | `ai-plan-insight` 返回非 2xx |
 
-## 测试
+## 测试与发布
 
-    python -m pytest -q
+```bash
+go vet ./...
+go test -race -v ./...
+```
 
-设计文档：`docs/superpowers/specs/2026-07-02-reporter-design.md`。
+推送形如 `v1.0.0` 的 Git Tag 即可触发 `.github/workflows/release.yml`，自动交叉编译全部 6 个目标平台并发布包含 `checksums.txt` 的 GitHub Release。

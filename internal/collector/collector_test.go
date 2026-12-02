@@ -1,0 +1,236 @@
+package collector
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/FlintyLemming/ai-usage-agent/internal/config"
+)
+
+func makeExecFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResolutionOrderManagedPreferredOverNPX(t *testing.T) {
+	dataDir := t.TempDir()
+	managedBin := filepath.Join(dataDir, "versions", "tokscale-0.4.2", "bin", "tokscale")
+	makeExecFile(t, managedBin)
+	if err := os.Symlink("versions/tokscale-0.4.2", filepath.Join(dataDir, "tokscale-current")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Config with tokscale_bin == "npx" (legacy default) should still prefer managed tokscale.
+	cfg := &config.Config{
+		SourceID:     "m",
+		InsightURL:   "http://localhost:8765",
+		TokscaleBin:  "npx",
+		TokscaleArgs: []string{"tokscale@latest", "graph"},
+		LookbackDays: 90,
+		DataDir:      dataDir,
+	}
+
+	var seenArgv []string
+	var seenEnv []string
+	res, err := Collect(context.Background(), cfg, Options{
+		DataDir: dataDir,
+		GOOS:    "linux",
+		Now:     time.Date(2026, 7, 2, 15, 0, 0, 0, time.FixedZone("UTC+8", 8*3600)),
+		Runner: func(ctx context.Context, argv []string, env []string) CommandResult {
+			seenArgv = argv
+			seenEnv = env
+			return CommandResult{Stdout: []byte(`{"contributions":[]}`)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if res.Source != "managed" {
+		t.Errorf("expected managed source, got %q", res.Source)
+	}
+	if res.TokscaleVersion != "0.4.2" {
+		t.Errorf("expected version 0.4.2, got %q", res.TokscaleVersion)
+	}
+	if len(seenArgv) != 4 || seenArgv[0] != managedBin || seenArgv[1] != "graph" || seenArgv[2] != "--since" || seenArgv[3] != "2026-04-03" {
+		t.Errorf("unexpected argv: %v", seenArgv)
+	}
+	for _, kv := range seenEnv {
+		if strings.HasPrefix(kv, "npm_config_yes=") {
+			t.Errorf("did not expect npm_config_yes for managed binary")
+		}
+	}
+}
+
+func TestResolutionOrderWindowsPointerFile(t *testing.T) {
+	dataDir := t.TempDir()
+	managedBin := filepath.Join(dataDir, "versions", "tokscale-0.5.0", "bin", "tokscale.exe")
+	makeExecFile(t, managedBin)
+	if err := os.WriteFile(filepath.Join(dataDir, "tokscale-current.txt"), []byte("versions\\tokscale-0.5.0\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{SourceID: "w", InsightURL: "http://localhost:8765", LookbackDays: 30}
+	argv, src, ver, err := ResolveInvocation(cfg, "2026-06-01", Options{DataDir: dataDir, GOOS: "windows"})
+	if err != nil {
+		t.Fatalf("ResolveInvocation: %v", err)
+	}
+	if src != "managed" || ver != "0.5.0" || argv[0] != managedBin {
+		t.Fatalf("unexpected result: src=%q ver=%q argv=%v", src, ver, argv)
+	}
+}
+
+func TestResolutionOrderCustomBinWinsOverManaged(t *testing.T) {
+	dataDir := t.TempDir()
+	managedBin := filepath.Join(dataDir, "versions", "tokscale-0.4.2", "bin", "tokscale")
+	makeExecFile(t, managedBin)
+	_ = os.Symlink("versions/tokscale-0.4.2", filepath.Join(dataDir, "tokscale-current"))
+
+	customBin := filepath.Join(t.TempDir(), "custom-tokscale")
+	makeExecFile(t, customBin)
+
+	cfg := &config.Config{
+		SourceID:        "m",
+		InsightURL:      "http://localhost:8765",
+		TokscaleBin:     customBin,
+		TokscaleArgs:    []string{"graph", "--extra"},
+		HasTokscaleArgs: true,
+		LookbackDays:    90,
+	}
+	argv, src, _, err := ResolveInvocation(cfg, "2026-04-03", Options{DataDir: dataDir, GOOS: "linux"})
+	if err != nil {
+		t.Fatalf("ResolveInvocation: %v", err)
+	}
+	if src != "custom" || argv[0] != customBin || argv[1] != "graph" || argv[2] != "--extra" {
+		t.Fatalf("unexpected custom invocation: src=%q argv=%v", src, argv)
+	}
+}
+
+func TestFallbackNPXSetsNonInteractiveEnvAndPreservesTZ(t *testing.T) {
+	fakeNPX := filepath.Join(t.TempDir(), "npx")
+	makeExecFile(t, fakeNPX)
+	t.Setenv("TZ", "America/Los_Angeles")
+
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://localhost:8765", LookbackDays: 90}
+	var seenArgv, seenEnv []string
+	res, err := Collect(context.Background(), cfg, Options{
+		DataDir: t.TempDir(),
+		GOOS:    "linux",
+		LookPath: func(name string) (string, error) {
+			if name == "npx" {
+				return fakeNPX, nil
+			}
+			return "", errors.New("not found")
+		},
+		Runner: func(ctx context.Context, argv []string, env []string) CommandResult {
+			seenArgv = argv
+			seenEnv = env
+			return CommandResult{Stdout: []byte(`{"meta":{"version":"0.4.0"},"contributions":[]}`)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if res.Source != "npx" || res.TokscaleVersion != "0.4.0" {
+		t.Errorf("unexpected res: %+v", res)
+	}
+	if seenArgv[0] != fakeNPX || seenArgv[1] != "tokscale@latest" || seenArgv[2] != "graph" {
+		t.Errorf("unexpected argv: %v", seenArgv)
+	}
+	foundYes := false
+	foundTZ := false
+	for _, kv := range seenEnv {
+		if kv == "npm_config_yes=true" {
+			foundYes = true
+		}
+		if kv == "TZ=America/Los_Angeles" {
+			foundTZ = true
+		}
+	}
+	if !foundYes {
+		t.Errorf("expected npm_config_yes=true in env")
+	}
+	if !foundTZ {
+		t.Errorf("expected ambient TZ preserved")
+	}
+}
+
+func TestCollectorErrorCodes(t *testing.T) {
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://localhost:8765", TokscaleBin: "nope-bin", LookbackDays: 90}
+	_, err := Collect(context.Background(), cfg, Options{
+		DataDir:  t.TempDir(),
+		GOOS:     "linux",
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	var ce *CollectorError
+	if !errors.As(err, &ce) || ce.ExitCode != 3 {
+		t.Fatalf("expected exit 3 for missing bin, got %v", err)
+	}
+
+	// Non-executable explicit path -> exit 3
+	nonExec := filepath.Join(t.TempDir(), "tokscale")
+	_ = os.WriteFile(nonExec, []byte("x"), 0o644)
+	cfg.TokscaleBin = nonExec
+	_, err = Collect(context.Background(), cfg, Options{DataDir: t.TempDir(), GOOS: "linux"})
+	if !errors.As(err, &ce) || ce.ExitCode != 3 {
+		t.Fatalf("expected exit 3 for non-exec bin, got %v", err)
+	}
+
+	// Make executable and test exit 4 (non-zero), exit 4 (timeout), exit 5 (bad json)
+	_ = os.Chmod(nonExec, 0o755)
+	_, err = Collect(context.Background(), cfg, Options{
+		DataDir: t.TempDir(),
+		GOOS:    "linux",
+		Runner: func(ctx context.Context, argv, env []string) CommandResult {
+			return CommandResult{ExitCode: 1, Stderr: []byte("boom")}
+		},
+	})
+	if !errors.As(err, &ce) || ce.ExitCode != 4 || !strings.Contains(ce.Message, "boom") {
+		t.Fatalf("expected exit 4 with boom, got %v", err)
+	}
+
+	_, err = Collect(context.Background(), cfg, Options{
+		DataDir: t.TempDir(),
+		GOOS:    "linux",
+		Runner: func(ctx context.Context, argv, env []string) CommandResult {
+			return CommandResult{TimedOut: true, Err: context.DeadlineExceeded}
+		},
+	})
+	if !errors.As(err, &ce) || ce.ExitCode != 4 || !strings.Contains(ce.Message, "timed out after 240 seconds") {
+		t.Fatalf("expected exit 4 timeout, got %v", err)
+	}
+
+	_, err = Collect(context.Background(), cfg, Options{
+		DataDir: t.TempDir(),
+		GOOS:    "linux",
+		Runner: func(ctx context.Context, argv, env []string) CommandResult {
+			return CommandResult{Stdout: []byte("not json")}
+		},
+	})
+	if !errors.As(err, &ce) || ce.ExitCode != 5 {
+		t.Fatalf("expected exit 5 bad json, got %v", err)
+	}
+}
+
+func TestSinceDateAndLocalTodayTimezone(t *testing.T) {
+	pdt := time.FixedZone("PDT", -7*3600)
+	now := time.Date(2026, 8, 30, 20, 12, 0, 0, pdt)
+	if got := LocalToday(now); got != "2026-08-30" {
+		t.Errorf("LocalToday = %q", got)
+	}
+	if got := SinceDate(0, now); got != "2026-08-30" {
+		t.Errorf("SinceDate(0) = %q", got)
+	}
+	if got := SinceDate(90, now); got != "2026-06-01" {
+		t.Errorf("SinceDate(90) = %q", got)
+	}
+}
