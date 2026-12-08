@@ -32,6 +32,7 @@ func decodeUTF16LE(t *testing.T, raw []byte) string {
 }
 
 func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
 	var seenReq EnrollRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agent/enroll" || r.Method != http.MethodPost {
@@ -158,6 +159,7 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 }
 
 func TestInstallDarwinPlistAndActivate(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
 	cfgPath := filepath.Join(base, "cfg", "config.json")
@@ -197,6 +199,7 @@ func TestInstallDarwinPlistAndActivate(t *testing.T) {
 }
 
 func TestInstallWindowsTaskBatVbsAndUTF16XML(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
 	base := t.TempDir()
 	cfgPath := filepath.Join(base, "cfg", "config.json")
 	stateDir := filepath.Join(base, "state")
@@ -240,6 +243,7 @@ func TestInstallWindowsTaskBatVbsAndUTF16XML(t *testing.T) {
 }
 
 func TestPlainInstallPreservesExistingConfig(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
 	base := t.TempDir()
 	cfgPath := filepath.Join(base, "config.json")
 	_ = os.WriteFile(cfgPath, []byte(`{"source_id":"keep-me","insight_url":"http://x"}`), 0o600)
@@ -258,5 +262,97 @@ func TestPlainInstallPreservesExistingConfig(t *testing.T) {
 	cfg, _ := config.Load(cfgPath)
 	if cfg.SourceID != "keep-me" {
 		t.Errorf("expected existing config untouched, got %q", cfg.SourceID)
+	}
+}
+
+func TestInstallLocksTokscaleTimezone(t *testing.T) {
+	cases := []struct {
+		platform     string
+		settingsRel  []string
+	}{
+		{"linux", []string{".config", "tokscale", "settings.json"}},
+		{"darwin", []string{".config", "tokscale", "settings.json"}},
+		{"windows", []string{"AppData", "Roaming", "tokscale", "settings.json"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.platform, func(t *testing.T) {
+			t.Setenv("TOKSCALE_CONFIG_DIR", "")
+			base := t.TempDir()
+			home := filepath.Join(base, "home")
+			settingsPath := filepath.Join(append([]string{home}, tc.settingsRel...)...)
+			if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(settingsPath, []byte(`{"colorPalette":"purple","scanner":{"bucketTimezone":"Asia/Tokyo"}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := Install(context.Background(), InstallOptions{
+				ConfigPath: filepath.Join(base, "cfg", "config.json"),
+				StateDir:   filepath.Join(base, "state"),
+				DataDir:    filepath.Join(base, "data"),
+				HomeDir:    home,
+				Platform:   tc.platform,
+				Hostname:   "devbox",
+				BinaryPath: "/usr/local/bin/ai-usage-reporter",
+			})
+			if err != nil {
+				t.Fatalf("Install(%s) failed: %v", tc.platform, err)
+			}
+
+			raw, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("read settings.json: %v", err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("unmarshal settings.json: %v", err)
+			}
+			if doc["colorPalette"] != "purple" {
+				t.Errorf("colorPalette = %v, want purple", doc["colorPalette"])
+			}
+			scanner, ok := doc["scanner"].(map[string]any)
+			if !ok {
+				t.Fatalf("scanner not object: %#v", doc["scanner"])
+			}
+			if scanner["bucketTimezone"] != "Asia/Shanghai" {
+				t.Errorf("bucketTimezone = %v, want Asia/Shanghai", scanner["bucketTimezone"])
+			}
+		})
+	}
+}
+
+func TestInstallFailsOnCorruptTokscaleSettings(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	settingsPath := filepath.Join(home, ".config", "tokscale", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Install(context.Background(), InstallOptions{
+		ConfigPath: filepath.Join(base, "cfg", "config.json"),
+		StateDir:   filepath.Join(base, "state"),
+		DataDir:    filepath.Join(base, "data"),
+		HomeDir:    home,
+		Platform:   "linux",
+		Hostname:   "devbox",
+		BinaryPath: "/usr/local/bin/ai-usage-reporter",
+	})
+	if err == nil {
+		t.Fatalf("expected error on corrupt tokscale settings.json")
+	}
+
+	after, readErr := os.ReadFile(settingsPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(after) != "{corrupt" {
+		t.Fatalf("corrupt settings.json must remain untouched, got %q", string(after))
 	}
 }

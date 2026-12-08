@@ -23,6 +23,7 @@ import (
 	"github.com/FlintyLemming/ai-usage-agent/internal/config"
 	"github.com/FlintyLemming/ai-usage-agent/internal/paths"
 	"github.com/FlintyLemming/ai-usage-agent/internal/state"
+	"github.com/FlintyLemming/ai-usage-agent/internal/tokscalesettings"
 	"github.com/FlintyLemming/ai-usage-agent/internal/version"
 )
 
@@ -344,6 +345,13 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		if exe, err := os.Executable(); err == nil {
 			fallbackBin = exe
 		}
+	}
+
+	if _, _, err := tokscalesettings.EnsureShanghaiTimezone(tokscalesettings.Options{
+		GOOS:    plat,
+		HomeDir: opts.HomeDir,
+	}); err != nil {
+		return nil, fmt.Errorf("lock tokscale timezone: %w", err)
 	}
 
 	if err := writeUnitFiles(plat, homeDir, stateDir, dataDir, cfgPath, fallbackBin, res); err != nil {

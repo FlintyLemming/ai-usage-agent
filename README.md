@@ -76,6 +76,7 @@ ai-usage-reporter uninstall [--purge]
   - `versions/agent-<ver>/ai-usage-reporter[.exe]`
   - `versions/tokscale-<ver>/bin/tokscale[.exe]`（含同目录依赖库如 `libFoundationModels.dylib`）
   - Unix 符号链接 `current` / `tokscale-current`；Windows 指针文件 `current.txt` / `tokscale-current.txt`
+- **时区锁定（UTC+8 / `Asia/Shanghai`）**：`install` 和每次 `run` 调用 `tokscale` 前都会无损原子更新本机 `tokscale` 的 `settings.json`，强制将 `scanner.bucketTimezone` 锁定为 `"Asia/Shanghai"`（保留其他全部配置项；文件损坏时拒绝覆盖并报错），同时 `--since` 与 `reported_at` 统一按 UTC+8 计算，与 `ai-plan-insight` 中台完全对齐。
 
 ### `tokscale` 解析顺序
 
