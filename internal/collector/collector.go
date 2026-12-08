@@ -17,11 +17,16 @@ import (
 	"github.com/FlintyLemming/ai-usage-agent/internal/config"
 	"github.com/FlintyLemming/ai-usage-agent/internal/mapper"
 	"github.com/FlintyLemming/ai-usage-agent/internal/paths"
+	"github.com/FlintyLemming/ai-usage-agent/internal/tokscalesettings"
 	"github.com/FlintyLemming/ai-usage-agent/internal/version"
 )
 
 // TokscaleTimeout matches the original Python 240s timeout.
 const TokscaleTimeout = 240 * time.Second
+
+// ShanghaiLocation is the fixed UTC+8 zone matching Asia/Shanghai and ai-plan-insight.
+// Using FixedZone avoids relying on host zoneinfo files under CGO_ENABLED=0 builds.
+var ShanghaiLocation = time.FixedZone(tokscalesettings.LockedTimezone, 8*3600)
 
 // CollectorError maps tokscale invocation failures to exit codes 3, 4, or 5.
 type CollectorError struct {
@@ -47,12 +52,13 @@ type Runner func(ctx context.Context, argv []string, env []string) CommandResult
 
 // Options customizes Collect for testing or cross-OS simulation.
 type Options struct {
-	DataDir string
-	GOOS    string
-	Now     time.Time
-	Timeout time.Duration
-	Runner  Runner
-	LookPath func(file string) (string, error)
+	DataDir           string
+	GOOS              string
+	TokscaleConfigDir string
+	Now               time.Time
+	Timeout           time.Duration
+	Runner            Runner
+	LookPath          func(file string) (string, error)
 }
 
 // CollectResult holds the parsed tokscale document and metadata about the invoked binary.
@@ -70,22 +76,23 @@ type TokscaleInfo struct {
 	Source     string // "custom", "managed", "npx", or "none"
 }
 
-// SinceDate returns "YYYY-MM-DD" equal to today (machine local time) minus lookbackDays.
-// tokscale ignores TZ and buckets usage by the machine's own local day, so the window
-// we ask for is anchored to that same local day.
+// SinceDate returns "YYYY-MM-DD" equal to today (Asia/Shanghai, UTC+8) minus lookbackDays.
+// tokscale's scanner.bucketTimezone is locked to Asia/Shanghai, so the collection window
+// is anchored to the same UTC+8 calendar day.
 func SinceDate(lookbackDays int, now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return now.AddDate(0, 0, -lookbackDays).Format("2006-01-02")
+	return now.In(ShanghaiLocation).AddDate(0, 0, -lookbackDays).Format("2006-01-02")
 }
 
-// LocalToday returns today's YYYY-MM-DD in the machine's local timezone.
+// LocalToday returns today's YYYY-MM-DD in Asia/Shanghai (UTC+8), matching the locked
+// tokscale bucketing timezone and ai-plan-insight's freeze watermark.
 func LocalToday(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return now.Format("2006-01-02")
+	return now.In(ShanghaiLocation).Format("2006-01-02")
 }
 
 // ResolveInvocation decides which tokscale binary and arguments to run following:
@@ -150,6 +157,16 @@ func Collect(ctx context.Context, cfg *config.Config, opts Options) (*CollectRes
 	argv, source, managedVer, err := ResolveInvocation(cfg, since, opts)
 	if err != nil {
 		return nil, err
+	}
+
+	if _, _, err := tokscalesettings.EnsureShanghaiTimezone(tokscalesettings.Options{
+		GOOS:      opts.GOOS,
+		ConfigDir: opts.TokscaleConfigDir,
+	}); err != nil {
+		return nil, &CollectorError{
+			Message:  fmt.Sprintf("lock tokscale timezone: %v", err),
+			ExitCode: 4,
+		}
 	}
 
 	env := append([]string{}, os.Environ()...)

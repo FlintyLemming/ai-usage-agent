@@ -2,9 +2,11 @@ package collector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -43,9 +45,10 @@ func TestResolutionOrderManagedPreferredOverNPX(t *testing.T) {
 	var seenArgv []string
 	var seenEnv []string
 	res, err := Collect(context.Background(), cfg, Options{
-		DataDir: dataDir,
-		GOOS:    "linux",
-		Now:     time.Date(2026, 7, 2, 15, 0, 0, 0, time.FixedZone("UTC+8", 8*3600)),
+		DataDir:           dataDir,
+		GOOS:              "linux",
+		TokscaleConfigDir: t.TempDir(),
+		Now:               time.Date(2026, 7, 2, 15, 0, 0, 0, time.FixedZone("UTC+8", 8*3600)),
 		Runner: func(ctx context.Context, argv []string, env []string) CommandResult {
 			seenArgv = argv
 			seenEnv = env
@@ -123,8 +126,9 @@ func TestFallbackNPXSetsNonInteractiveEnvAndPreservesTZ(t *testing.T) {
 	cfg := &config.Config{SourceID: "m", InsightURL: "http://localhost:8765", LookbackDays: 90}
 	var seenArgv, seenEnv []string
 	res, err := Collect(context.Background(), cfg, Options{
-		DataDir: t.TempDir(),
-		GOOS:    "linux",
+		DataDir:           t.TempDir(),
+		GOOS:              "linux",
+		TokscaleConfigDir: t.TempDir(),
 		LookPath: func(name string) (string, error) {
 			if name == "npx" {
 				return fakeNPX, nil
@@ -187,9 +191,11 @@ func TestCollectorErrorCodes(t *testing.T) {
 
 	// Make executable and test exit 4 (non-zero), exit 4 (timeout), exit 5 (bad json)
 	_ = os.Chmod(nonExec, 0o755)
+	tokCfgDir := t.TempDir()
 	_, err = Collect(context.Background(), cfg, Options{
-		DataDir: t.TempDir(),
-		GOOS:    "linux",
+		DataDir:           t.TempDir(),
+		GOOS:              "linux",
+		TokscaleConfigDir: tokCfgDir,
 		Runner: func(ctx context.Context, argv, env []string) CommandResult {
 			return CommandResult{ExitCode: 1, Stderr: []byte("boom")}
 		},
@@ -199,8 +205,9 @@ func TestCollectorErrorCodes(t *testing.T) {
 	}
 
 	_, err = Collect(context.Background(), cfg, Options{
-		DataDir: t.TempDir(),
-		GOOS:    "linux",
+		DataDir:           t.TempDir(),
+		GOOS:              "linux",
+		TokscaleConfigDir: tokCfgDir,
 		Runner: func(ctx context.Context, argv, env []string) CommandResult {
 			return CommandResult{TimedOut: true, Err: context.DeadlineExceeded}
 		},
@@ -210,8 +217,9 @@ func TestCollectorErrorCodes(t *testing.T) {
 	}
 
 	_, err = Collect(context.Background(), cfg, Options{
-		DataDir: t.TempDir(),
-		GOOS:    "linux",
+		DataDir:           t.TempDir(),
+		GOOS:              "linux",
+		TokscaleConfigDir: tokCfgDir,
 		Runner: func(ctx context.Context, argv, env []string) CommandResult {
 			return CommandResult{Stdout: []byte("not json")}
 		},
@@ -222,15 +230,120 @@ func TestCollectorErrorCodes(t *testing.T) {
 }
 
 func TestSinceDateAndLocalTodayTimezone(t *testing.T) {
+	// 2026-08-30 20:12 PDT (-07:00) == 2026-08-31 11:12+08:00 (Asia/Shanghai)
 	pdt := time.FixedZone("PDT", -7*3600)
-	now := time.Date(2026, 8, 30, 20, 12, 0, 0, pdt)
-	if got := LocalToday(now); got != "2026-08-30" {
-		t.Errorf("LocalToday = %q", got)
+	nowPDT := time.Date(2026, 8, 30, 20, 12, 0, 0, pdt)
+	if got := LocalToday(nowPDT); got != "2026-08-31" {
+		t.Errorf("LocalToday(PDT) = %q, want 2026-08-31", got)
 	}
-	if got := SinceDate(0, now); got != "2026-08-30" {
-		t.Errorf("SinceDate(0) = %q", got)
+	if got := SinceDate(0, nowPDT); got != "2026-08-31" {
+		t.Errorf("SinceDate(0, PDT) = %q, want 2026-08-31", got)
 	}
-	if got := SinceDate(90, now); got != "2026-06-01" {
-		t.Errorf("SinceDate(90) = %q", got)
+	if got := SinceDate(90, nowPDT); got != "2026-06-02" {
+		t.Errorf("SinceDate(90, PDT) = %q, want 2026-06-02", got)
+	}
+
+	// 2026-12-08 00:30 JST (+09:00) == 2026-12-07 23:30+08:00 (Asia/Shanghai)
+	jst := time.FixedZone("JST", 9*3600)
+	nowJST := time.Date(2026, 12, 8, 0, 30, 0, 0, jst)
+	if got := LocalToday(nowJST); got != "2026-12-07" {
+		t.Errorf("LocalToday(JST) = %q, want 2026-12-07", got)
+	}
+	if got := SinceDate(0, nowJST); got != "2026-12-07" {
+		t.Errorf("SinceDate(0, JST) = %q, want 2026-12-07", got)
+	}
+}
+
+func TestCollectLocksTokscaleTimezoneBeforeRunning(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
+	tokCfgDir := t.TempDir()
+	settingsPath := filepath.Join(tokCfgDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"colorPalette":"green","scanner":{"bucketTimezone":"Asia/Tokyo"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "tokscale")
+	makeExecFile(t, fakeBin)
+	cfg := &config.Config{
+		SourceID:     "m",
+		InsightURL:   "http://localhost:8765",
+		TokscaleBin:  fakeBin,
+		LookbackDays: 90,
+	}
+
+	runnerCalled := false
+	_, err := Collect(context.Background(), cfg, Options{
+		DataDir:           t.TempDir(),
+		GOOS:              runtime.GOOS,
+		TokscaleConfigDir: tokCfgDir,
+		Now:               time.Date(2026, 12, 8, 0, 30, 0, 0, time.FixedZone("JST", 9*3600)),
+		Runner: func(ctx context.Context, argv []string, env []string) CommandResult {
+			runnerCalled = true
+			raw, readErr := os.ReadFile(settingsPath)
+			if readErr != nil {
+				t.Fatalf("read settings.json inside runner: %v", readErr)
+			}
+			var doc map[string]any
+			if unmarshalErr := json.Unmarshal(raw, &doc); unmarshalErr != nil {
+				t.Fatalf("unmarshal settings.json inside runner: %v", unmarshalErr)
+			}
+			if doc["colorPalette"] != "green" {
+				t.Errorf("colorPalette = %v, want green", doc["colorPalette"])
+			}
+			scanner := doc["scanner"].(map[string]any)
+			if scanner["bucketTimezone"] != "Asia/Shanghai" {
+				t.Errorf("bucketTimezone = %v, want Asia/Shanghai", scanner["bucketTimezone"])
+			}
+			for _, kv := range env {
+				if strings.HasPrefix(kv, "TOKSCALE_CONFIG_DIR=") && kv != "TOKSCALE_CONFIG_DIR=" {
+					t.Errorf("Collect must not inject TOKSCALE_CONFIG_DIR into subprocess env: %q", kv)
+				}
+			}
+			return CommandResult{Stdout: []byte(`{"contributions":[]}`)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if !runnerCalled {
+		t.Fatalf("expected runner to be called")
+	}
+}
+
+func TestCollectFailsAndDoesNotRunTokscaleOnCorruptSettings(t *testing.T) {
+	tokCfgDir := t.TempDir()
+	settingsPath := filepath.Join(tokCfgDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{invalid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "tokscale")
+	makeExecFile(t, fakeBin)
+	cfg := &config.Config{
+		SourceID:     "m",
+		InsightURL:   "http://localhost:8765",
+		TokscaleBin:  fakeBin,
+		LookbackDays: 90,
+	}
+
+	_, err := Collect(context.Background(), cfg, Options{
+		DataDir:           t.TempDir(),
+		GOOS:              runtime.GOOS,
+		TokscaleConfigDir: tokCfgDir,
+		Runner: func(ctx context.Context, argv []string, env []string) CommandResult {
+			t.Fatalf("runner must not be called when settings.json cannot be locked")
+			return CommandResult{}
+		},
+	})
+	var ce *CollectorError
+	if !errors.As(err, &ce) || ce.ExitCode != 4 {
+		t.Fatalf("expected CollectorError exit 4, got %v", err)
+	}
+	after, readErr := os.ReadFile(settingsPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(after) != "{invalid" {
+		t.Fatalf("corrupt settings.json must not be overwritten, got %q", string(after))
 	}
 }

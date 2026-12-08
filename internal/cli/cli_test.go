@@ -60,8 +60,9 @@ func TestConfigFlagBeforeAndAfterSubcommand(t *testing.T) {
 				}, nil
 			},
 			Upload: func(ctx context.Context, cfg *config.Config, points []mapper.Point, reportedAt, stateDir string, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.UploadResult, error) {
-				if reportedAt != "2026-08-30" {
-					t.Errorf("expected local day 2026-08-30, got %q", reportedAt)
+				// 2026-08-30 20:12 PDT (-07:00) == 2026-08-31 11:12+08:00 (Asia/Shanghai)
+				if reportedAt != "2026-08-31" {
+					t.Errorf("expected Asia/Shanghai day 2026-08-31, got %q", reportedAt)
 				}
 				return &uploader.UploadResult{PointsSent: len(points)}, nil
 			},
