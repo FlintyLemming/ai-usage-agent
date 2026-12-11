@@ -73,6 +73,7 @@ type InstallOptions struct {
 	Hostname     string
 	BinaryPath   string // fallback executable path if managed current does not exist yet
 	EnrollToken  string
+	ReEnroll     bool
 	ServerURL    string
 	InsightURL   string
 	SourceID     string
@@ -212,9 +213,34 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 	var cfg *config.Config
 	hasDirectFlags := opts.InsightURL != "" || opts.SourceID != "" || opts.HasAuthToken || opts.ManifestURL != "" || opts.NoAutoUpdate
+	if opts.ReEnroll && opts.EnrollToken == "" {
+		return nil, errors.New("--re-enroll requires --enroll")
+	}
+	lock, err := state.AcquireUpdateLock(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("acquire installer lock: %w", err)
+	}
+	defer lock.Release()
 
 	switch {
 	case opts.EnrollToken != "":
+		sourceID := opts.SourceID
+		if _, err := os.Lstat(cfgPath); err == nil {
+			if !opts.ReEnroll {
+				return nil, fmt.Errorf("agent config already exists at %s. Use ai-usage-reporter update to upgrade, or install --enroll <token> --re-enroll to renew enrollment", cfgPath)
+			}
+			existing, err := config.Load(cfgPath)
+			if err != nil {
+				return nil, fmt.Errorf("read existing config before re-enrollment: %w", err)
+			}
+			cfg = existing
+			if sourceID == "" && !(strings.HasPrefix(existing.SourceID, "<") && strings.HasSuffix(existing.SourceID, ">")) {
+				sourceID = existing.SourceID
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("check for existing config: %w", err)
+		}
+
 		serverURL := opts.ServerURL
 		if serverURL == "" {
 			serverURL = opts.InsightURL
@@ -223,7 +249,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 			Token:    opts.EnrollToken,
 			Hostname: host,
 			Platform: fullPlatform,
-			SourceID: opts.SourceID,
+			SourceID: sourceID,
 		}
 		enrolled, err := Enroll(ctx, serverURL, enrollment, opts.HTTPClient)
 		if err != nil {
@@ -231,32 +257,32 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		}
 		res.Enrolled = true
 
-		autoUpd := true
-		if enrolled.AutoUpdate != nil {
-			autoUpd = *enrolled.AutoUpdate
+		if cfg == nil {
+			autoUpdate := enrolled.AutoUpdate
+			if autoUpdate == nil {
+				autoUpdate = config.BoolPtr(true)
+			}
+			cfg = &config.Config{
+				AutoUpdate:            autoUpdate,
+				LookbackDays:          config.DefaultLookbackDays,
+				RequestTimeoutSeconds: config.DefaultRequestTimeoutSeconds,
+			}
 		}
 		if opts.NoAutoUpdate {
-			autoUpd = false
+			cfg.AutoUpdate = config.BoolPtr(false)
 		}
-
-		sourceID := enrolled.SourceID
-		if opts.SourceID != "" {
-			sourceID = opts.SourceID
+		if sourceID == "" {
+			sourceID = enrolled.SourceID
 		}
-		manifestURL := enrolled.ManifestURL
+		cfg.SourceID = sourceID
+		cfg.InsightURL = enrolled.InsightURL
+		cfg.AuthToken = enrolled.AuthToken
+		cfg.ManifestURL = enrolled.ManifestURL
 		if opts.ManifestURL != "" {
-			manifestURL = opts.ManifestURL
+			cfg.ManifestURL = opts.ManifestURL
 		}
-
-		cfg = &config.Config{
-			SourceID:              sourceID,
-			InsightURL:            enrolled.InsightURL,
-			AuthToken:             enrolled.AuthToken,
-			ManifestURL:           manifestURL,
-			AutoUpdate:            config.BoolPtr(autoUpd),
-			LookbackDays:          config.DefaultLookbackDays,
-			RequestTimeoutSeconds: config.DefaultRequestTimeoutSeconds,
-			DataDir:               opts.DataDir,
+		if opts.DataDir != "" {
+			cfg.DataDir = opts.DataDir
 		}
 		if err := config.Write(cfgPath, cfg); err != nil {
 			return nil, err

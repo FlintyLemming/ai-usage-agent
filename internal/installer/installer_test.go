@@ -154,6 +154,95 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 	}
 }
 
+func TestEnrollmentWithExistingConfig(t *testing.T) {
+	t.Setenv("TOKSCALE_CONFIG_DIR", "")
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	dataDir := filepath.Join(root, "custom-data")
+	oldConfig, err := json.Marshal(config.Config{
+		SourceID:              "existing-id",
+		InsightURL:            "https://insight.example.com",
+		DataDir:               dataDir,
+		TokscaleBin:           "custom-tokscale",
+		TokscaleArgs:          []string{"graph"},
+		LookbackDays:          29,
+		RequestTimeoutSeconds: 41,
+		AutoUpdate:            config.BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, oldConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan EnrollRequest, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var enrollment EnrollRequest
+		if err := json.NewDecoder(r.Body).Decode(&enrollment); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		requests <- enrollment
+		_ = json.NewEncoder(w).Encode(EnrollResponse{
+			SourceID:   "token-default-id",
+			AuthToken:  config.StringPtr("renewed-token"),
+			AutoUpdate: config.BoolPtr(true),
+		})
+	}))
+	defer srv.Close()
+	opts := InstallOptions{
+		ConfigPath:  cfgPath,
+		StateDir:    filepath.Join(root, "state"),
+		HomeDir:     root,
+		Platform:    "linux",
+		EnrollToken: "tok-123",
+		ServerURL:   srv.URL,
+		HTTPClient:  srv.Client(),
+	}
+
+	if _, err := Install(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "agent config already exists") {
+		t.Fatalf("expected existing config error, got %v", err)
+	}
+	if len(requests) != 0 {
+		t.Fatal("repeated install submitted an enrollment request")
+	}
+	if raw, err := os.ReadFile(cfgPath); err != nil || !bytes.Equal(raw, oldConfig) {
+		t.Fatalf("repeated install altered the existing config, read error %v", err)
+	}
+
+	opts.ReEnroll = true
+	for _, changeID := range []string{"", "explicit-new-id"} {
+		opts.SourceID = changeID
+		expectedID := changeID
+		if expectedID == "" {
+			expectedID = "existing-id"
+		}
+		if _, err := Install(context.Background(), opts); err != nil {
+			t.Fatalf("explicit re-enrollment failed: %v", err)
+		}
+		select {
+		case got := <-requests:
+			if got.SourceID != expectedID {
+				t.Errorf("requested source ID = %q, want %q", got.SourceID, expectedID)
+			}
+		default:
+			t.Fatal("re-enrollment did not submit a request")
+		}
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SourceID != expectedID || cfg.AuthToken == nil || *cfg.AuthToken != "renewed-token" {
+			t.Error("re-enrollment did not retain the requested identity with the renewed credentials")
+		}
+		if cfg.DataDir != dataDir || cfg.TokscaleBin != "custom-tokscale" || !cfg.HasTokscaleArgs ||
+			len(cfg.TokscaleArgs) != 1 || cfg.TokscaleArgs[0] != "graph" || cfg.LookbackDays != 29 ||
+			cfg.RequestTimeoutSeconds != 41 || cfg.AutoUpdateEnabled() {
+			t.Error("re-enrollment replaced local settings")
+		}
+	}
+}
+
 func TestInstallDarwinPlistAndActivate(t *testing.T) {
 	t.Setenv("TOKSCALE_CONFIG_DIR", "")
 	base := t.TempDir()

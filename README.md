@@ -23,6 +23,8 @@
 
 安装脚本会自动下载并校验 `ai-usage-reporter` 与对应平台的独立 `tokscale` 二进制，无需预先安装 Python 或 Node.js。
 
+已有配置时，一键安装会停止。更新已安装的版本可运行 `ai-usage-reporter update`。需要更新注册凭据时，使用支持 `--re-enroll` 的客户端运行 `ai-usage-reporter install --enroll <token> --server-url https://<insight-host> --re-enroll --activate`，默认沿用已有设备 ID。
+
 ## 手动构建与安装
 
 前置：Go 1.23+（标准库零第三方依赖）。

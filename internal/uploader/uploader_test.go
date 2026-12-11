@@ -131,6 +131,29 @@ func TestUploadErrorCodesAndPendingReplay(t *testing.T) {
 	}
 }
 
+func TestUploadSkipsPendingForPreviousSource(t *testing.T) {
+	cfg := testCfg()
+	stateDir := t.TempDir()
+	if _, err := state.SavePending(stateDir, Payload{SourceID: "previous-source", Points: []mapper.Point{}}); err != nil {
+		t.Fatal(err)
+	}
+	var sentIDs []string
+	poster := func(ctx context.Context, url string, body []byte, headers http.Header, timeout time.Duration) (int, []byte, error) {
+		var payload Payload
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		sentIDs = append(sentIDs, payload.SourceID)
+		return 200, nil, nil
+	}
+	if _, err := Upload(context.Background(), cfg, nil, "2026-07-02", stateDir, AgentMeta{}, poster); err != nil {
+		t.Fatal(err)
+	}
+	if len(sentIDs) != 1 || sentIDs[0] != cfg.SourceID || state.HasPending(stateDir) {
+		t.Fatalf("expected one report for %q and an empty queue, sent %v", cfg.SourceID, sentIDs)
+	}
+}
+
 func TestUploadLegacyPendingDirReplay(t *testing.T) {
 	cfg := testCfg()
 	stateDir := t.TempDir()

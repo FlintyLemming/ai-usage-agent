@@ -347,6 +347,7 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 	var (
 		subCfg         string
 		enrollToken    string
+		reEnroll       bool
 		serverURL      string
 		insightURL     string
 		sourceID       string
@@ -360,6 +361,7 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 
 	fs.StringVar(&subCfg, "config", "", "config path")
 	fs.StringVar(&enrollToken, "enroll", "", "enrollment token from ai-plan-insight")
+	fs.BoolVar(&reEnroll, "re-enroll", false, "replace an existing enrollment while keeping its source ID unless --source-id is given")
 	fs.StringVar(&serverURL, "server-url", "", "ai-plan-insight base URL for enrollment")
 	fs.StringVar(&insightURL, "insight-url", "", "ai-plan-insight base URL")
 	fs.StringVar(&sourceID, "source-id", "", "unique source identifier for this device")
@@ -396,6 +398,7 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 	res, err := a.Install(ctx, installer.InstallOptions{
 		ConfigPath:   cfgPath,
 		EnrollToken:  enrollToken,
+		ReEnroll:     reEnroll,
 		ServerURL:    serverURL,
 		InsightURL:   insightURL,
 		SourceID:     sourceID,

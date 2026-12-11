@@ -152,7 +152,7 @@ func PostRaw(ctx context.Context, cfg *config.Config, body []byte, meta AgentMet
 	return respBody, nil
 }
 
-// Upload replays any pending snapshot first (preserving its older reported_at),
+// Upload replays a pending snapshot for the configured source first (preserving its older reported_at),
 // then POSTs the fresh snapshot. On any failure, saves the fresh snapshot as
 // pending.json and returns UploaderError. On success, deletes pending.json and
 // returns the sent point count plus any optional update hint from the server.
@@ -171,7 +171,10 @@ func Upload(ctx context.Context, cfg *config.Config, points []mapper.Point, repo
 	}
 
 	pending, _ := state.LoadPending(stateDir)
-	if pending != nil {
+	var pendingIdentity struct {
+		SourceID string `json:"source_id"`
+	}
+	if pending != nil && json.Unmarshal(pending, &pendingIdentity) == nil && pendingIdentity.SourceID == cfg.SourceID {
 		if _, err := PostRaw(ctx, cfg, pending, meta, poster); err != nil {
 			_, _ = state.SavePending(stateDir, freshBytes)
 			return nil, err
