@@ -44,7 +44,6 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 			InsightURL:  "https://insight.example.com",
 			AuthToken:   config.StringPtr("push-secret"),
 			SourceID:    "enrolled-host",
-			SourceLabel: config.StringPtr("Default Label"),
 			ManifestURL: "https://insight.example.com/api/agent/manifest.json",
 			AutoUpdate:  config.BoolPtr(true),
 		})
@@ -65,20 +64,18 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 
 	var cmds [][]string
 	res, err := Install(context.Background(), InstallOptions{
-		ConfigPath:     cfgPath,
-		StateDir:       stateDir,
-		DataDir:        dataDir,
-		HomeDir:        home,
-		Platform:       "linux",
-		Arch:           "amd64",
-		Hostname:       "devbox",
-		EnrollToken:    "tok-123",
-		ServerURL:      srv.URL,
-		SourceID:       "override-id",
-		SourceLabel:    "Custom Label",
-		HasSourceLabel: true,
-		Activate:       true,
-		HTTPClient:     srv.Client(),
+		ConfigPath:  cfgPath,
+		StateDir:    stateDir,
+		DataDir:     dataDir,
+		HomeDir:     home,
+		Platform:    "linux",
+		Arch:        "amd64",
+		Hostname:    "devbox",
+		EnrollToken: "tok-123",
+		ServerURL:   srv.URL,
+		SourceID:    "override-id",
+		Activate:    true,
+		HTTPClient:  srv.Client(),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cmds = append(cmds, append([]string{name}, args...))
 			return nil, nil
@@ -90,7 +87,7 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 	if !res.Enrolled || !res.Activated {
 		t.Fatalf("expected enrolled and activated: %+v", res)
 	}
-	if seenReq.Token != "tok-123" || seenReq.Hostname != "devbox" || seenReq.Platform != "linux-amd64" {
+	if seenReq.Token != "tok-123" || seenReq.Hostname != "devbox" || seenReq.Platform != "linux-amd64" || seenReq.SourceID != "override-id" {
 		t.Errorf("unexpected enroll request: %+v", seenReq)
 	}
 
@@ -98,8 +95,7 @@ func TestEnrollAndInstallLinuxWithSpacesAndActivate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load written config: %v", err)
 	}
-	if cfg.SourceID != "override-id" || cfg.SourceLabel == nil || *cfg.SourceLabel != "Custom Label" ||
-		cfg.AuthToken == nil || *cfg.AuthToken != "push-secret" {
+	if cfg.SourceID != "override-id" || cfg.AuthToken == nil || *cfg.AuthToken != "push-secret" {
 		t.Errorf("unexpected config: %+v", cfg)
 	}
 	if runtime.GOOS != "windows" {
@@ -267,8 +263,8 @@ func TestPlainInstallPreservesExistingConfig(t *testing.T) {
 
 func TestInstallLocksTokscaleTimezone(t *testing.T) {
 	cases := []struct {
-		platform     string
-		settingsRel  []string
+		platform    string
+		settingsRel []string
 	}{
 		{"linux", []string{".config", "tokscale", "settings.json"}},
 		{"darwin", []string{".config", "tokscale", "settings.json"}},

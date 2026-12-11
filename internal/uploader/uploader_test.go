@@ -33,7 +33,6 @@ func testCfg() *config.Config {
 func TestUploadHeadersPayloadAndUpdateHint(t *testing.T) {
 	cfg := testCfg()
 	cfg.AuthToken = config.StringPtr("sekret")
-	cfg.SourceLabel = config.StringPtr("Mac Mini")
 	stateDir := t.TempDir()
 
 	var posts []capturedPost
@@ -63,6 +62,9 @@ func TestUploadHeadersPayloadAndUpdateHint(t *testing.T) {
 		t.Fatalf("expected 1 post, got %d", len(posts))
 	}
 	p := posts[0]
+	if _, exists := p.body["source_label"]; exists || p.body["source_id"] != cfg.SourceID {
+		t.Errorf("unexpected source identity in payload: %v", p.body)
+	}
 	if p.url != "http://localhost:8765/api/usage/report" {
 		t.Errorf("url = %q", p.url)
 	}
@@ -135,12 +137,15 @@ func TestUploadLegacyPendingDirReplay(t *testing.T) {
 	legacy := filepath.Join(stateDir, "pending")
 	_ = os.MkdirAll(legacy, 0o755)
 	_ = os.WriteFile(filepath.Join(legacy, "00010.json"), []byte(`{"source_id":"m","reported_at":"2026-06-30","points":[]}`), 0o600)
-	_ = os.WriteFile(filepath.Join(legacy, "00099.json"), []byte(`{"source_id":"m","reported_at":"2026-07-01","points":[]}`), 0o600)
+	_ = os.WriteFile(filepath.Join(legacy, "00099.json"), []byte(`{"source_id":"m","source_label":"Old Name","reported_at":"2026-07-01","points":[]}`), 0o600)
 
 	var dates []string
 	poster := func(ctx context.Context, url string, body []byte, headers http.Header, timeout time.Duration) (int, []byte, error) {
 		var m map[string]any
 		_ = json.Unmarshal(body, &m)
+		if _, exists := m["source_label"]; exists {
+			t.Errorf("queued report still contains source_label: %v", m)
+		}
 		dates = append(dates, m["reported_at"].(string))
 		return 200, nil, nil
 	}

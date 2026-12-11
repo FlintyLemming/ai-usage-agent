@@ -50,6 +50,7 @@ type EnrollRequest struct {
 	Token    string `json:"token"`
 	Hostname string `json:"hostname,omitempty"`
 	Platform string `json:"platform,omitempty"`
+	SourceID string `json:"source_id,omitempty"`
 }
 
 // EnrollResponse is returned by POST <server-url>/api/agent/enroll.
@@ -57,35 +58,32 @@ type EnrollResponse struct {
 	InsightURL  string  `json:"insight_url"`
 	AuthToken   *string `json:"auth_token"`
 	SourceID    string  `json:"source_id"`
-	SourceLabel *string `json:"source_label"`
 	ManifestURL string  `json:"manifest_url"`
 	AutoUpdate  *bool   `json:"auto_update"`
 }
 
 // InstallOptions controls the install subcommand behavior.
 type InstallOptions struct {
-	ConfigPath     string
-	StateDir       string
-	DataDir        string
-	HomeDir        string
-	Platform       string // "darwin", "linux", "windows" (defaults to runtime.GOOS)
-	Arch           string // defaults to runtime.GOARCH
-	Hostname       string
-	BinaryPath     string // fallback executable path if managed current does not exist yet
-	EnrollToken    string
-	ServerURL      string
-	InsightURL     string
-	SourceID       string
-	SourceLabel    string
-	HasSourceLabel bool
-	AuthToken      string
-	HasAuthToken   bool
-	ManifestURL    string
-	NoAutoUpdate   bool
-	Activate       bool
-	HTTPClient     *http.Client
-	RunCmd         CommandRunner
-	UID            string // optional override for macOS launchctl gui/<uid>
+	ConfigPath   string
+	StateDir     string
+	DataDir      string
+	HomeDir      string
+	Platform     string // "darwin", "linux", "windows" (defaults to runtime.GOOS)
+	Arch         string // defaults to runtime.GOARCH
+	Hostname     string
+	BinaryPath   string // fallback executable path if managed current does not exist yet
+	EnrollToken  string
+	ServerURL    string
+	InsightURL   string
+	SourceID     string
+	AuthToken    string
+	HasAuthToken bool
+	ManifestURL  string
+	NoAutoUpdate bool
+	Activate     bool
+	HTTPClient   *http.Client
+	RunCmd       CommandRunner
+	UID          string // optional override for macOS launchctl gui/<uid>
 }
 
 // InstallResult reports written files, activation status, and manual hints.
@@ -118,23 +116,18 @@ type UninstallOptions struct {
 }
 
 // Enroll exchanges a short-lived enrollment token for agent configuration.
-func Enroll(ctx context.Context, serverURL, token, hostname, plat string, client *http.Client) (*EnrollResponse, error) {
+func Enroll(ctx context.Context, serverURL string, enrollment EnrollRequest, client *http.Client) (*EnrollResponse, error) {
 	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if base == "" {
 		return nil, errors.New("--server-url is required with --enroll")
 	}
-	if strings.TrimSpace(token) == "" {
+	if strings.TrimSpace(enrollment.Token) == "" {
 		return nil, errors.New("--enroll token cannot be empty")
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	reqPayload := EnrollRequest{
-		Token:    token,
-		Hostname: hostname,
-		Platform: plat,
-	}
-	body, err := json.Marshal(reqPayload)
+	body, err := json.Marshal(enrollment)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +166,7 @@ func Enroll(ctx context.Context, serverURL, token, hostname, plat string, client
 		out.InsightURL = base
 	}
 	if strings.TrimSpace(out.SourceID) == "" {
-		out.SourceID = hostname
+		out.SourceID = enrollment.Hostname
 	}
 	return &out, nil
 }
@@ -218,7 +211,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 	}
 
 	var cfg *config.Config
-	hasDirectFlags := opts.InsightURL != "" || opts.SourceID != "" || opts.HasSourceLabel || opts.HasAuthToken || opts.ManifestURL != "" || opts.NoAutoUpdate
+	hasDirectFlags := opts.InsightURL != "" || opts.SourceID != "" || opts.HasAuthToken || opts.ManifestURL != "" || opts.NoAutoUpdate
 
 	switch {
 	case opts.EnrollToken != "":
@@ -226,7 +219,13 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		if serverURL == "" {
 			serverURL = opts.InsightURL
 		}
-		enrolled, err := Enroll(ctx, serverURL, opts.EnrollToken, host, fullPlatform, opts.HTTPClient)
+		enrollment := EnrollRequest{
+			Token:    opts.EnrollToken,
+			Hostname: host,
+			Platform: fullPlatform,
+			SourceID: opts.SourceID,
+		}
+		enrolled, err := Enroll(ctx, serverURL, enrollment, opts.HTTPClient)
 		if err != nil {
 			return nil, err
 		}
@@ -244,14 +243,6 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		if opts.SourceID != "" {
 			sourceID = opts.SourceID
 		}
-		sourceLabel := enrolled.SourceLabel
-		if opts.HasSourceLabel {
-			if opts.SourceLabel == "" {
-				sourceLabel = nil
-			} else {
-				sourceLabel = config.StringPtr(opts.SourceLabel)
-			}
-		}
 		manifestURL := enrolled.ManifestURL
 		if opts.ManifestURL != "" {
 			manifestURL = opts.ManifestURL
@@ -259,7 +250,6 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 		cfg = &config.Config{
 			SourceID:              sourceID,
-			SourceLabel:           sourceLabel,
 			InsightURL:            enrolled.InsightURL,
 			AuthToken:             enrolled.AuthToken,
 			ManifestURL:           manifestURL,
@@ -289,13 +279,6 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		}
 		if opts.SourceID != "" {
 			cfg.SourceID = opts.SourceID
-		}
-		if opts.HasSourceLabel {
-			if opts.SourceLabel == "" {
-				cfg.SourceLabel = nil
-			} else {
-				cfg.SourceLabel = config.StringPtr(opts.SourceLabel)
-			}
 		}
 		if opts.HasAuthToken {
 			if opts.AuthToken == "" {

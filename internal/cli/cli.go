@@ -24,13 +24,13 @@ import (
 
 // App bundles injectable dependencies for testability.
 type App struct {
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Now     func() time.Time
-	Collect func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error)
-	Upload  func(ctx context.Context, cfg *config.Config, points []mapper.Point, reportedAt, stateDir string, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.UploadResult, error)
-	Update  func(ctx context.Context, opts updater.Options) (*updater.Result, error)
-	Install func(ctx context.Context, opts installer.InstallOptions) (*installer.InstallResult, error)
+	Stdout    io.Writer
+	Stderr    io.Writer
+	Now       func() time.Time
+	Collect   func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error)
+	Upload    func(ctx context.Context, cfg *config.Config, points []mapper.Point, reportedAt, stateDir string, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.UploadResult, error)
+	Update    func(ctx context.Context, opts updater.Options) (*updater.Result, error)
+	Install   func(ctx context.Context, opts installer.InstallOptions) (*installer.InstallResult, error)
 	Uninstall func(ctx context.Context, opts installer.UninstallOptions) error
 }
 
@@ -350,7 +350,6 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 		serverURL      string
 		insightURL     string
 		sourceID       string
-		sourceLabel    string
 		authToken      string
 		manifestURL    string
 		noAutoUpdate   bool
@@ -364,7 +363,7 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 	fs.StringVar(&serverURL, "server-url", "", "ai-plan-insight base URL for enrollment")
 	fs.StringVar(&insightURL, "insight-url", "", "ai-plan-insight base URL")
 	fs.StringVar(&sourceID, "source-id", "", "unique source identifier for this device")
-	fs.StringVar(&sourceLabel, "source-label", "", "human-readable display label")
+	fs.String("source-label", "", "deprecated and ignored (set display names in the admin page)")
 	fs.StringVar(&authToken, "auth-token", "", "bearer token for usage push API")
 	fs.StringVar(&manifestURL, "manifest-url", "", "custom update manifest URL")
 	fs.BoolVar(&noAutoUpdate, "no-auto-update", false, "disable automatic updates")
@@ -379,12 +378,11 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 		return 2
 	}
 
-	hasSourceLabel := false
 	hasAuthToken := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "source-label":
-			hasSourceLabel = true
+			fmt.Fprintln(a.Stderr, "Ignoring --source-label. Set the device display name in the admin page.")
 		case "auth-token":
 			hasAuthToken = true
 		}
@@ -396,18 +394,16 @@ func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) i
 
 	cfgPath := resolveConfigPath(globalCfg, subCfg)
 	res, err := a.Install(ctx, installer.InstallOptions{
-		ConfigPath:     cfgPath,
-		EnrollToken:    enrollToken,
-		ServerURL:      serverURL,
-		InsightURL:     insightURL,
-		SourceID:       sourceID,
-		SourceLabel:    sourceLabel,
-		HasSourceLabel: hasSourceLabel,
-		AuthToken:      authToken,
-		HasAuthToken:   hasAuthToken,
-		ManifestURL:    manifestURL,
-		NoAutoUpdate:   noAutoUpdate,
-		Activate:       activate,
+		ConfigPath:   cfgPath,
+		EnrollToken:  enrollToken,
+		ServerURL:    serverURL,
+		InsightURL:   insightURL,
+		SourceID:     sourceID,
+		AuthToken:    authToken,
+		HasAuthToken: hasAuthToken,
+		ManifestURL:  manifestURL,
+		NoAutoUpdate: noAutoUpdate,
+		Activate:     activate,
 	})
 	if err != nil {
 		fmt.Fprintf(a.Stderr, "install error: %v\n", err)

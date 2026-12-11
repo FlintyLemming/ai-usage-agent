@@ -38,7 +38,6 @@ func newConfigError(format string, args ...any) *ConfigError {
 // Config represents the agent's config.json.
 type Config struct {
 	SourceID              string   `json:"source_id"`
-	SourceLabel           *string  `json:"source_label"`
 	InsightURL            string   `json:"insight_url"`
 	AuthToken             *string  `json:"auth_token,omitempty"`
 	ManifestURL           string   `json:"manifest_url,omitempty"`
@@ -128,10 +127,6 @@ func Parse(raw []byte) (*Config, error) {
 		return nil, err
 	}
 
-	sourceLabel, err := optionalNullableString(obj, "source_label")
-	if err != nil {
-		return nil, err
-	}
 	authToken, err := optionalNullableString(obj, "auth_token")
 	if err != nil {
 		return nil, err
@@ -164,7 +159,6 @@ func Parse(raw []byte) (*Config, error) {
 
 	return &Config{
 		SourceID:              sourceID,
-		SourceLabel:           sourceLabel,
 		InsightURL:            insightURL,
 		AuthToken:             authToken,
 		ManifestURL:           manifestURL,
@@ -318,7 +312,6 @@ func Write(path string, cfg *Config) error {
 func WriteTemplate(path, hostname string) error {
 	cfg := &Config{
 		SourceID:              fmt.Sprintf("<%s>", hostname),
-		SourceLabel:           nil,
 		InsightURL:            "http://127.0.0.1:8765",
 		AutoUpdate:            BoolPtr(true),
 		LookbackDays:          DefaultLookbackDays,

@@ -36,7 +36,6 @@ type AgentMeta struct {
 // Payload is the JSON body sent to POST /api/usage/report.
 type Payload struct {
 	SourceID        string         `json:"source_id"`
-	SourceLabel     *string        `json:"source_label"`
 	ReportedAt      string         `json:"reported_at"`
 	Points          []mapper.Point `json:"points"`
 	AgentVersion    string         `json:"agent_version,omitempty"`
@@ -72,7 +71,6 @@ func BuildPayload(cfg *config.Config, points []mapper.Point, reportedAt string, 
 	}
 	return Payload{
 		SourceID:        cfg.SourceID,
-		SourceLabel:     cfg.SourceLabel,
 		ReportedAt:      reportedAt,
 		Points:          points,
 		AgentVersion:    meta.AgentVersion,

@@ -41,9 +41,6 @@ func TestLoadValidConfig(t *testing.T) {
 	if cfg.SourceID != "macbook-flinty" {
 		t.Errorf("SourceID = %q", cfg.SourceID)
 	}
-	if cfg.SourceLabel == nil || *cfg.SourceLabel != "MacBook Pro" {
-		t.Errorf("SourceLabel = %v", cfg.SourceLabel)
-	}
 	if cfg.AuthToken == nil || *cfg.AuthToken != "sekret" {
 		t.Errorf("AuthToken = %v", cfg.AuthToken)
 	}
@@ -67,9 +64,6 @@ func TestLoadMinimalDefaults(t *testing.T) {
 	cfg, err := Load(p)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
-	}
-	if cfg.SourceLabel != nil {
-		t.Errorf("expected nil SourceLabel")
 	}
 	if cfg.LookbackDays != 90 || cfg.RequestTimeoutSeconds != 30 {
 		t.Errorf("unexpected defaults: lookback=%d timeout=%d", cfg.LookbackDays, cfg.RequestTimeoutSeconds)

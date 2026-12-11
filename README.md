@@ -44,7 +44,6 @@ ai-usage-reporter install --enroll <token> --server-url https://<insight-host> -
 ai-usage-reporter install \
   --insight-url https://<insight-host> \
   --source-id my-laptop \
-  --source-label "My Laptop" \
   --auth-token <secret> \
   --activate
 

@@ -106,7 +106,7 @@ func SavePending(stateDir string, payload any) (string, error) {
 	return p, nil
 }
 
-// LoadPending returns the pending payload bytes if valid JSON, or nil.
+// LoadPending returns a queued report ready to upload, or nil if none is available.
 // Migrates legacy pending/*.json directory first and discards corrupt files.
 func LoadPending(stateDir string) (json.RawMessage, error) {
 	MigrateLegacyPending(stateDir)
@@ -118,9 +118,15 @@ func LoadPending(stateDir string) (json.RawMessage, error) {
 		}
 		return nil, err
 	}
-	if !json.Valid(raw) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		_ = DeletePending(stateDir)
 		return nil, nil
+	}
+	// Older agents saved the device's display name alongside the usage data.
+	if _, exists := fields["source_label"]; exists {
+		delete(fields, "source_label")
+		return json.Marshal(fields)
 	}
 	return json.RawMessage(raw), nil
 }
