@@ -49,8 +49,12 @@ ai-usage-reporter install \
   --auth-token <secret> \
   --activate
 
-# 执行一次采集与上报（成功退出码 0）
+# 执行一次采集与上报（成功退出码 0）；上报逐条事件，旧版 tokscale/服务端自动回退到每日汇总
 ai-usage-reporter run [--config PATH]
+
+# 一次性回填本机全部历史事件（默认 since=2000-01-01，until=今天 UTC+8，每 7 天一个 chunk）
+ai-usage-reporter backfill [--config PATH] [--since YYYY-MM-DD] [--until YYYY-MM-DD] \
+  [--chunk-days 7] [--dry-run] [--yes]
 
 # 查看当前版本、tokscale 路径/版本、配置与最近运行状态
 ai-usage-reporter status [--config PATH]
@@ -81,9 +85,15 @@ ai-usage-reporter uninstall [--purge]
 
 ### `tokscale` 解析顺序
 
-1. 若 `config.json` 显式设置了非空且非 `"npx"` 的 `tokscale_bin`，使用 `[tokscale_bin, ...tokscale_args, "--since", YYYY-MM-DD]`。
-2. 否则若存在托管版 `<data_dir>/tokscale-current/bin/tokscale[.exe]`，直接调用 `[managed_bin, "graph", "--since", YYYY-MM-DD]`。
-3. 否则回退到 `npx tokscale@latest graph --since YYYY-MM-DD`（自动设置 `npm_config_yes=true`）。
+1. 若 `config.json` 显式设置了非空且非 `"npx"` 的 `tokscale_bin`，使用 `[tokscale_bin, ...tokscale_args, "--since", YYYY-MM-DD]`（默认子命令为 `events --json --no-spinner`；旧版回退路径为 `graph`）。
+2. 否则若存在托管版 `<data_dir>/tokscale-current/bin/tokscale[.exe]`，直接调用 `[managed_bin, "events", "--json", "--no-spinner", "--since", YYYY-MM-DD]`（旧版回退路径为 `graph`）。
+3. 否则回退到 `npx tokscale@latest events --json --no-spinner --since YYYY-MM-DD`（自动设置 `npm_config_yes=true`；旧版回退路径为 `graph`）。
+4. 若 `tokscale` 不支持 `events` 子命令（旧版二进制）或服务端 `/api/usage/events` 返回 404/405，`run` 会打印 `WARN reporter:` 并回退到原有 `graph` → `/api/usage/report` 每日汇总路径。
+
+### 事件上报与回填
+
+- `run` 每次以 `events --json --since <今天 UTC+8 - event_lookback_days>`（`event_lookback_days` 默认 `2`，校验 >= 1）导出逐条消息事件并 POST 到 `<insight_url>/api/usage/events`，按 2000 条或约 2 MB 自动分批；服务端按 `(source_id, eventKey)` 幂等，因此不使用 `pending.json` 重试队列，失败后下次运行重发即可。
+- `backfill` 用于把本机全部历史一次性回填到事件库：按 `--chunk-days`（默认 7）逐段调用 `events --since/--until` 并上传。`--dry-run` 输出各日期与模型的 old/new 差异摘要且不写入（同时给出 `--yes` 时 `--dry-run` 优先）；真实写入必须显式 `--yes`（或在交互终端确认），且不改动 `state.json` / 更新状态。
 
 ### 自更新与回滚
 

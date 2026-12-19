@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,27 +26,34 @@ import (
 
 // App bundles injectable dependencies for testability.
 type App struct {
-	Stdout    io.Writer
-	Stderr    io.Writer
-	Now       func() time.Time
-	Collect   func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error)
-	Upload    func(ctx context.Context, cfg *config.Config, points []mapper.Point, reportedAt, stateDir string, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.UploadResult, error)
-	Update    func(ctx context.Context, opts updater.Options) (*updater.Result, error)
-	Install   func(ctx context.Context, opts installer.InstallOptions) (*installer.InstallResult, error)
-	Uninstall func(ctx context.Context, opts installer.UninstallOptions) error
+	Stdout        io.Writer
+	Stderr        io.Writer
+	Stdin         io.Reader // optional; defaults to os.Stdin
+	Now           func() time.Time
+	Collect       func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error)
+	CollectEvents func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.EventsResult, error)
+	Upload        func(ctx context.Context, cfg *config.Config, points []mapper.Point, reportedAt, stateDir string, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.UploadResult, error)
+	UploadEvents  func(ctx context.Context, cfg *config.Config, events []collector.Event, opts uploader.EventsUploadOptions, meta uploader.AgentMeta, poster uploader.Poster) (*uploader.EventsUploadResult, error)
+	Update        func(ctx context.Context, opts updater.Options) (*updater.Result, error)
+	Install       func(ctx context.Context, opts installer.InstallOptions) (*installer.InstallResult, error)
+	Uninstall     func(ctx context.Context, opts installer.UninstallOptions) error
+	IsTTY         func() bool // optional stdin TTY check; defaults to os.Stdin terminal probe
 }
 
 // DefaultApp constructs a production App instance.
 func DefaultApp() *App {
 	return &App{
-		Stdout:    os.Stdout,
-		Stderr:    os.Stderr,
-		Now:       time.Now,
-		Collect:   collector.Collect,
-		Upload:    uploader.Upload,
-		Update:    updater.Run,
-		Install:   installer.Install,
-		Uninstall: installer.Uninstall,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
+		Stdin:         os.Stdin,
+		Now:           time.Now,
+		Collect:       collector.Collect,
+		CollectEvents: collector.CollectEvents,
+		Upload:        uploader.Upload,
+		UploadEvents:  uploader.UploadEvents,
+		Update:        updater.Run,
+		Install:       installer.Install,
+		Uninstall:     installer.Uninstall,
 	}
 }
 
@@ -67,8 +76,20 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if a.Collect == nil {
 		a.Collect = collector.Collect
 	}
+	if a.CollectEvents == nil {
+		a.CollectEvents = collector.CollectEvents
+	}
 	if a.Upload == nil {
 		a.Upload = uploader.Upload
+	}
+	if a.UploadEvents == nil {
+		a.UploadEvents = uploader.UploadEvents
+	}
+	if a.Stdin == nil {
+		a.Stdin = os.Stdin
+	}
+	if a.IsTTY == nil {
+		a.IsTTY = func() bool { return isTerminal(os.Stdin) }
 	}
 	if a.Update == nil {
 		a.Update = updater.Run
@@ -112,6 +133,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch subcmd {
 	case "run":
 		return a.cmdRun(ctx, globalConfig, subArgs)
+	case "backfill":
+		return a.cmdBackfill(ctx, globalConfig, subArgs)
 	case "install":
 		return a.cmdInstall(ctx, globalConfig, subArgs)
 	case "uninstall":
@@ -138,11 +161,20 @@ func (a *App) printUsage() {
 	fmt.Fprintln(a.Stderr, "")
 	fmt.Fprintln(a.Stderr, "Commands:")
 	fmt.Fprintln(a.Stderr, "  run        Collect usage from tokscale and upload to ai-plan-insight")
+	fmt.Fprintln(a.Stderr, "  backfill   Re-upload all local history as raw events (one-shot; see backfill --help)")
 	fmt.Fprintln(a.Stderr, "  install    Configure agent (enroll or flags) and install OS scheduler")
 	fmt.Fprintln(a.Stderr, "  uninstall  Disable/remove OS scheduler (add --purge to remove data/config)")
 	fmt.Fprintln(a.Stderr, "  status     Show agent version, tokscale info, paths, and last run status")
 	fmt.Fprintln(a.Stderr, "  update     Check or apply agent & managed tokscale updates")
 	fmt.Fprintln(a.Stderr, "  version    Print version and platform")
+	fmt.Fprintln(a.Stderr, "")
+	fmt.Fprintln(a.Stderr, "Backfill flags:")
+	fmt.Fprintln(a.Stderr, "  --since YYYY-MM-DD   Start date (default 2000-01-01)")
+	fmt.Fprintln(a.Stderr, "  --until YYYY-MM-DD   End date (default: today UTC+8)")
+	fmt.Fprintln(a.Stderr, "  --dry-run            Preview per-date diff without writing")
+	fmt.Fprintln(a.Stderr, "  --yes                Confirm writing (required for real backfill)")
+	fmt.Fprintln(a.Stderr, "  --chunk-days N       Days per collection chunk (default 7)")
+	fmt.Fprintln(a.Stderr, "  --config PATH        Config path")
 }
 
 func resolveConfigPath(globalCfg, subCfg string) string {
@@ -186,73 +218,115 @@ func (a *App) executeRun(ctx context.Context, cfgPath string) int {
 	_ = os.MkdirAll(stateDir, 0o700)
 	dataDir := cfg.ResolvedDataDir()
 	now := a.Now()
-	nowISO := now.Format(time.RFC3339)
+	consecutive := state.Read(stateDir).ConsecutiveFailures
 
-	prior := state.Read(stateDir)
-	consecutive := prior.ConsecutiveFailures
+	meta := uploader.AgentMeta{
+		AgentVersion:  version.Version,
+		AgentPlatform: version.Platform(),
+	}
 
+	// Primary path: upload raw per-message events.
+	eventsRes, evErr := a.CollectEvents(ctx, cfg, collector.Options{
+		DataDir: dataDir,
+		Now:     now,
+	})
+	if evErr == nil {
+		meta.TokscaleVersion = eventsRes.TokscaleVersion
+		var events []collector.Event
+		if eventsRes.Document != nil {
+			events = eventsRes.Document.Events
+		}
+		upRes, upErr := a.UploadEvents(ctx, cfg, events, uploader.EventsUploadOptions{}, meta, nil)
+		if upErr == nil {
+			return a.finishRunSuccess(ctx, cfg, cfgPath, stateDir, dataDir, now, eventsRes.Source, eventsRes.TokscaleVersion, true, len(events), upRes.Inserted, upRes.Updated, upRes.Unchanged, upRes.Update)
+		}
+		if errors.Is(upErr, uploader.ErrEventsEndpointNotFound) {
+			fmt.Fprintf(a.Stderr, "WARN reporter: events endpoint unavailable (%v); falling back to legacy daily report\n", upErr)
+			return a.runLegacy(ctx, cfg, cfgPath, stateDir, dataDir, now, meta, consecutive)
+		}
+		return a.failRun(stateDir, dataDir, now, consecutive, "uploader error: %v\n", upErr)
+	}
+	if errors.Is(evErr, collector.ErrEventsUnsupported) {
+		fmt.Fprintf(a.Stderr, "WARN reporter: tokscale events subcommand unavailable (%v); falling back to legacy daily report\n", evErr)
+		return a.runLegacy(ctx, cfg, cfgPath, stateDir, dataDir, now, meta, consecutive)
+	}
+	return a.failRun(stateDir, dataDir, now, consecutive, "collector error: %v\n", evErr)
+}
+
+// runLegacy is the pre-events flow: tokscale graph -> MapPoints -> Upload.
+func (a *App) runLegacy(ctx context.Context, cfg *config.Config, cfgPath, stateDir, dataDir string, now time.Time, meta uploader.AgentMeta, consecutive int) int {
 	collectRes, err := a.Collect(ctx, cfg, collector.Options{
 		DataDir: dataDir,
 		Now:     now,
 	})
 	if err != nil {
-		errMsg := err.Error()
-		resStr := "error"
-		_, _ = state.Update(stateDir, func(s *state.State) {
-			s.LastRunAt = &nowISO
-			s.LastResult = &resStr
-			s.LastError = &errMsg
-			s.ConsecutiveFailures = consecutive + 1
-			s.PointsSentLast = 0
-		})
-		a.handleRunFailureRollback(stateDir, dataDir, now)
-		fmt.Fprintf(a.Stderr, "collector error: %v\n", err)
-		var colErr *collector.CollectorError
-		if errors.As(err, &colErr) {
-			return colErr.ExitCode
-		}
-		return 4
+		return a.failRun(stateDir, dataDir, now, consecutive, "collector error: %v\n", err)
 	}
+	meta.TokscaleVersion = collectRes.TokscaleVersion
 
 	points := mapper.MapPoints(collectRes.Document)
 	reportedAt := collector.LocalToday(now)
-	meta := uploader.AgentMeta{
-		AgentVersion:    version.Version,
-		TokscaleVersion: collectRes.TokscaleVersion,
-		AgentPlatform:   version.Platform(),
-	}
 
 	uploadRes, err := a.Upload(ctx, cfg, points, reportedAt, stateDir, meta, nil)
 	if err != nil {
-		errMsg := err.Error()
-		resStr := "error"
-		_, _ = state.Update(stateDir, func(s *state.State) {
-			s.LastRunAt = &nowISO
-			s.LastResult = &resStr
-			s.LastError = &errMsg
-			s.ConsecutiveFailures = consecutive + 1
-			s.PointsSentLast = 0
-		})
-		a.handleRunFailureRollback(stateDir, dataDir, now)
-		fmt.Fprintf(a.Stderr, "uploader error: %v\n", err)
-		var upErr *uploader.UploaderError
-		if errors.As(err, &upErr) {
-			return upErr.ExitCode
-		}
-		return 7
+		return a.failRun(stateDir, dataDir, now, consecutive, "uploader error: %v\n", err)
 	}
+	return a.finishRunSuccess(ctx, cfg, cfgPath, stateDir, dataDir, now, collectRes.Source, collectRes.TokscaleVersion, false, uploadRes.PointsSent, 0, 0, 0, uploadRes.Update)
+}
 
+// failRun records a failed run in state, handles rollback, prints errLine and returns the mapped exit code.
+func (a *App) failRun(stateDir, dataDir string, now time.Time, consecutive int, errLine string, err error) int {
+	nowISO := now.Format(time.RFC3339)
+	errMsg := err.Error()
+	resStr := "error"
+	_, _ = state.Update(stateDir, func(s *state.State) {
+		s.LastRunAt = &nowISO
+		s.LastResult = &resStr
+		s.LastError = &errMsg
+		s.ConsecutiveFailures = consecutive + 1
+		s.PointsSentLast = 0
+		s.EventsSentLast = 0
+	})
+	a.handleRunFailureRollback(stateDir, dataDir, now)
+	fmt.Fprintf(a.Stderr, errLine, err)
+	var colErr *collector.CollectorError
+	if errors.As(err, &colErr) {
+		return colErr.ExitCode
+	}
+	var upErr *uploader.UploaderError
+	if errors.As(err, &upErr) {
+		return upErr.ExitCode
+	}
+	if strings.HasPrefix(errLine, "collector") {
+		return 4
+	}
+	return 7
+}
+
+// finishRunSuccess updates state, logs the success line, refreshes units and handles auto-update.
+func (a *App) finishRunSuccess(ctx context.Context, cfg *config.Config, cfgPath, stateDir, dataDir string, now time.Time, tokscaleSource, tokscaleVersion string, usedEvents bool, n, inserted, updated, unchanged int, hint *uploader.UpdateHint) int {
+	nowISO := now.Format(time.RFC3339)
 	okStr := "ok"
 	_, _ = state.Update(stateDir, func(s *state.State) {
 		s.LastRunAt = &nowISO
 		s.LastResult = &okStr
 		s.LastError = nil
 		s.ConsecutiveFailures = 0
-		s.PointsSentLast = uploadRes.PointsSent
+		if usedEvents {
+			s.EventsSentLast = n
+			s.PointsSentLast = 0
+		} else {
+			s.EventsSentLast = 0
+			s.PointsSentLast = n
+		}
 	})
 	updater.RecordRunSuccess(stateDir, version.Version)
 
-	fmt.Fprintf(a.Stderr, "INFO reporter: sent %d points\n", uploadRes.PointsSent)
+	if usedEvents {
+		fmt.Fprintf(a.Stderr, "INFO reporter: sent %d events (inserted %d, updated %d, unchanged %d)\n", n, inserted, updated, unchanged)
+	} else {
+		fmt.Fprintf(a.Stderr, "INFO reporter: sent %d points\n", n)
+	}
 
 	// Refresh scheduler units if unit schema version was bumped.
 	if err := installer.RefreshUnitsIfNeeded(cfgPath, stateDir, dataDir); err != nil {
@@ -260,8 +334,8 @@ func (a *App) executeRun(ctx context.Context, cfgPath string) int {
 	}
 
 	// Server-driven auto-update ONLY runs after upload succeeds, and never fails exit code 0.
-	if cfg.AutoUpdateEnabled() && uploadRes.Update != nil {
-		a.maybeAutoUpdate(ctx, cfg, stateDir, dataDir, collectRes.Source, collectRes.TokscaleVersion, uploadRes.Update, now)
+	if cfg.AutoUpdateEnabled() && hint != nil {
+		a.maybeAutoUpdate(ctx, cfg, stateDir, dataDir, tokscaleSource, tokscaleVersion, hint, now)
 	}
 
 	return 0
@@ -338,6 +412,236 @@ func (a *App) maybeAutoUpdate(ctx context.Context, cfg *config.Config, stateDir,
 	if updRes.Tokscale.Updated {
 		fmt.Fprintf(a.Stderr, "INFO reporter: updated tokscale %s -> %s\n", updRes.Tokscale.CurrentVersion, updRes.Tokscale.TargetVersion)
 	}
+}
+
+// backfillChunk is one date-range window collected and uploaded by backfill.
+type backfillChunk struct {
+	Since string
+	Until string
+}
+
+// buildBackfillChunks splits [since, until] into consecutive windows of chunkDays days (inclusive bounds).
+// Empty until means "today in UTC+8".
+func buildBackfillChunks(since, until string, chunkDays int, now time.Time) ([]backfillChunk, error) {
+	if chunkDays < 1 {
+		return nil, fmt.Errorf("--chunk-days must be >= 1")
+	}
+	start, err := time.ParseInLocation("2006-01-02", since, collector.ShanghaiLocation)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --since %q: expected YYYY-MM-DD", since)
+	}
+	endStr := until
+	if endStr == "" {
+		endStr = collector.LocalToday(now)
+	}
+	end, err := time.ParseInLocation("2006-01-02", endStr, collector.ShanghaiLocation)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --until %q: expected YYYY-MM-DD", until)
+	}
+	if end.Before(start) {
+		return nil, fmt.Errorf("--until (%s) must not be before --since (%s)", endStr, since)
+	}
+	var chunks []backfillChunk
+	for cur := start; !cur.After(end); {
+		chunkEnd := cur.AddDate(0, 0, chunkDays-1)
+		if chunkEnd.After(end) {
+			chunkEnd = end
+		}
+		chunks = append(chunks, backfillChunk{
+			Since: cur.Format("2006-01-02"),
+			Until: chunkEnd.Format("2006-01-02"),
+		})
+		cur = chunkEnd.AddDate(0, 0, 1)
+	}
+	return chunks, nil
+}
+
+func (a *App) cmdBackfill(ctx context.Context, globalCfg string, args []string) int {
+	fs := flag.NewFlagSet("backfill", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var (
+		subCfg    string
+		since     string
+		until     string
+		dryRun    bool
+		yes       bool
+		chunkDays int
+	)
+	fs.StringVar(&subCfg, "config", "", "config path")
+	fs.StringVar(&since, "since", "2000-01-01", "start date (YYYY-MM-DD, inclusive)")
+	fs.StringVar(&until, "until", "", "end date (YYYY-MM-DD, inclusive; default: today UTC+8)")
+	fs.BoolVar(&dryRun, "dry-run", false, "preview per-date diff without writing")
+	fs.BoolVar(&yes, "yes", false, "confirm writing (required unless --dry-run)")
+	fs.IntVar(&chunkDays, "chunk-days", 7, "days per collection chunk")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	// --dry-run wins over --yes.
+	if dryRun {
+		yes = false
+	}
+
+	cfgPath := resolveConfigPath(globalCfg, subCfg)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "config error: %v\n", err)
+		var ce *config.ConfigError
+		if errors.As(err, &ce) {
+			return ce.ExitCode
+		}
+		return 2
+	}
+
+	now := a.Now()
+	chunks, err := buildBackfillChunks(since, until, chunkDays, now)
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "backfill error: %v\n", err)
+		return 2
+	}
+	effectiveUntil := until
+	if effectiveUntil == "" {
+		effectiveUntil = collector.LocalToday(now)
+	}
+
+	// Real writes require confirmation before collecting anything.
+	if !dryRun && !yes {
+		if !a.IsTTY() {
+			fmt.Fprintln(a.Stderr, "backfill error: refusing to write without --yes (stdin is not a terminal); re-run with --yes or use --dry-run")
+			return 1
+		}
+		fmt.Fprintf(a.Stderr, "Backfill will upload events from %s to %s to %s. Proceed? [y/N] ", since, effectiveUntil, cfg.EventsURL())
+		line, _ := bufio.NewReader(a.Stdin).ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans != "y" && ans != "yes" {
+			fmt.Fprintln(a.Stderr, "backfill aborted by user")
+			return 1
+		}
+	}
+
+	dataDir := cfg.ResolvedDataDir()
+	baseMeta := uploader.AgentMeta{
+		AgentVersion:  version.Version,
+		AgentPlatform: version.Platform(),
+	}
+
+	fmt.Fprintf(a.Stdout, "backfill range: %s .. %s (%d chunk(s), chunk-days=%d, dry-run=%v)\n", since, effectiveUntil, len(chunks), chunkDays, dryRun)
+
+	type chunkOutcome struct {
+		chunk  backfillChunk
+		events int
+	}
+	outcomes := make([]chunkOutcome, 0, len(chunks))
+	totalEvents := 0
+	totalReceived, totalInserted, totalUpdated, totalUnchanged := 0, 0, 0, 0
+	dateSet := make(map[string]struct{})
+	var mergedDates []uploader.DryRunDateDiff
+
+	for _, ch := range chunks {
+		collectRes, err := a.CollectEvents(ctx, cfg, collector.Options{
+			DataDir: dataDir,
+			Now:     now,
+			Since:   ch.Since,
+			Until:   ch.Until,
+		})
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "collector error: %v\n", err)
+			var ce *collector.CollectorError
+			if errors.As(err, &ce) {
+				return ce.ExitCode
+			}
+			var ue *collector.EventsUnsupportedError
+			if errors.As(err, &ue) {
+				return ue.ExitCode
+			}
+			return 4
+		}
+		var events []collector.Event
+		if collectRes.Document != nil {
+			events = collectRes.Document.Events
+		}
+		meta := baseMeta
+		meta.TokscaleVersion = collectRes.TokscaleVersion
+
+		batchID := fmt.Sprintf("backfill-%s-%s", ch.Since, ch.Until)
+		upRes, err := a.UploadEvents(ctx, cfg, events, uploader.EventsUploadOptions{
+			DryRun:  dryRun,
+			BatchID: batchID,
+		}, meta, nil)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "uploader error: %v\n", err)
+			var ue *uploader.UploaderError
+			if errors.As(err, &ue) {
+				return ue.ExitCode
+			}
+			return 7
+		}
+
+		outcomes = append(outcomes, chunkOutcome{chunk: ch, events: len(events)})
+		totalEvents += len(events)
+		fmt.Fprintf(a.Stdout, "chunk %s..%s: %d events\n", ch.Since, ch.Until, len(events))
+
+		if dryRun {
+			mergedDates = append(mergedDates, upRes.DryRunDates...)
+			continue
+		}
+
+		totalReceived += upRes.Received
+		totalInserted += upRes.Inserted
+		totalUpdated += upRes.Updated
+		totalUnchanged += upRes.Unchanged
+		for _, d := range upRes.Dates {
+			dateSet[d] = struct{}{}
+		}
+	}
+
+	if dryRun {
+		mergedDates = uploader.MergeDryRunDateDiffs(mergedDates)
+		var oldTotal, newTotal, deltaTotal float64
+		changed := 0
+		for _, d := range mergedDates {
+			oldTotal += d.OldTotal
+			newTotal += d.NewTotal
+			deltaTotal += d.DeltaTotal
+			if uploader.DryRunDateChanged(d) {
+				changed++
+			}
+		}
+		fmt.Fprintf(a.Stdout, "dry-run summary: dates=%d dates_changed=%d old_total=%.6f new_total=%.6f delta_total=%.6f\n",
+			len(mergedDates), changed, oldTotal, newTotal, deltaTotal)
+		if changed > 0 {
+			fmt.Fprintln(a.Stdout, "changed dates:")
+			for _, d := range mergedDates {
+				if !uploader.DryRunDateChanged(d) {
+					continue
+				}
+				fmt.Fprintf(a.Stdout, "  %s: old=%.6f new=%.6f delta=%+.6f\n", d.Date, d.OldTotal, d.NewTotal, d.DeltaTotal)
+				for _, m := range d.Models {
+					if m.Status == "unchanged" {
+						continue
+					}
+					fmt.Fprintf(a.Stdout, "    %s: %.6f -> %.6f (%s)\n", m.ModelID, m.OldTotal, m.NewTotal, m.Status)
+				}
+			}
+		}
+		fmt.Fprintln(a.Stdout, "dry-run only: no data was written. Re-run without --dry-run and add --yes to commit.")
+		return 0
+	}
+
+	dates := make([]string, 0, len(dateSet))
+	for d := range dateSet {
+		dates = append(dates, d)
+	}
+	sort.Strings(dates)
+	fmt.Fprintf(a.Stdout, "backfill committed: events=%d received=%d inserted=%d updated=%d unchanged=%d dates=%d\n",
+		totalEvents, totalReceived, totalInserted, totalUpdated, totalUnchanged, len(dates))
+	if len(dates) > 0 {
+		fmt.Fprintf(a.Stdout, "dates: %s\n", strings.Join(dates, ","))
+	}
+	return 0
 }
 
 func (a *App) cmdInstall(ctx context.Context, globalCfg string, args []string) int {
@@ -515,6 +819,7 @@ func (a *App) cmdStatus(ctx context.Context, globalCfg string, args []string) in
 	fmt.Fprintf(a.Stdout, "last_error:           %s\n", ptrOrNone(s.LastError))
 	fmt.Fprintf(a.Stdout, "consecutive_failures: %d\n", s.ConsecutiveFailures)
 	fmt.Fprintf(a.Stdout, "points_sent_last:     %d\n", s.PointsSentLast)
+	fmt.Fprintf(a.Stdout, "events_sent_last:     %d\n", s.EventsSentLast)
 	fmt.Fprintf(a.Stdout, "pending_count:        %d\n", s.PendingCount)
 	if s.PendingVerifyVersion != "" {
 		fmt.Fprintf(a.Stdout, "pending_verify:       %s (failures: %d)\n", s.PendingVerifyVersion, s.PendingVerifyFailures)

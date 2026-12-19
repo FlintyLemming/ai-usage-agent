@@ -265,6 +265,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 			cfg = &config.Config{
 				AutoUpdate:            autoUpdate,
 				LookbackDays:          config.DefaultLookbackDays,
+				EventLookbackDays:     config.DefaultEventLookbackDays,
 				RequestTimeoutSeconds: config.DefaultRequestTimeoutSeconds,
 			}
 		}
@@ -297,6 +298,7 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 				InsightURL:            "http://127.0.0.1:8765",
 				AutoUpdate:            config.BoolPtr(true),
 				LookbackDays:          config.DefaultLookbackDays,
+				EventLookbackDays:     config.DefaultEventLookbackDays,
 				RequestTimeoutSeconds: config.DefaultRequestTimeoutSeconds,
 			}
 		}

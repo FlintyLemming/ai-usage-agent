@@ -20,6 +20,12 @@ import (
 	"github.com/FlintyLemming/ai-usage-agent/internal/version"
 )
 
+// eventsUnsupported makes App fall back to the legacy graph/report flow in tests
+// that stub only Collect/Upload.
+func eventsUnsupported(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.EventsResult, error) {
+	return nil, &collector.EventsUnsupportedError{Message: "events unsupported", ExitCode: 4}
+}
+
 func writeTestCfg(t *testing.T, dir string, extra string) string {
 	t.Helper()
 	p := filepath.Join(dir, "config.json")
@@ -42,9 +48,10 @@ func TestConfigFlagBeforeAndAfterSubcommand(t *testing.T) {
 	} {
 		var out, errBuf bytes.Buffer
 		app := &App{
-			Stdout: &out,
-			Stderr: &errBuf,
-			Now:    func() time.Time { return time.Date(2026, 8, 30, 20, 12, 0, 0, time.FixedZone("PDT", -7*3600)) },
+			Stdout:        &out,
+			Stderr:        &errBuf,
+			Now:           func() time.Time { return time.Date(2026, 8, 30, 20, 12, 0, 0, time.FixedZone("PDT", -7*3600)) },
+			CollectEvents: eventsUnsupported,
 			Collect: func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error) {
 				return &collector.CollectResult{
 					Document: &mapper.TokscaleDocument{
@@ -87,9 +94,10 @@ func TestAutoUpdateAfterUploadNeverFailsRunExitCode(t *testing.T) {
 	updateCalled := false
 	var out, errBuf bytes.Buffer
 	app := &App{
-		Stdout: &out,
-		Stderr: &errBuf,
-		Now:    func() time.Time { return time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC) },
+		Stdout:        &out,
+		Stderr:        &errBuf,
+		Now:           func() time.Time { return time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC) },
+		CollectEvents: eventsUnsupported,
 		Collect: func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error) {
 			return &collector.CollectResult{Document: &mapper.TokscaleDocument{}, TokscaleVersion: "0.4.0"}, nil
 		},
@@ -171,6 +179,7 @@ func TestVersionAndStatusAndErrorExitCodes(t *testing.T) {
 
 	// collector error -> exit 3
 	cfgPath := writeTestCfg(t, dir, "")
+	app.CollectEvents = eventsUnsupported
 	app.Collect = func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error) {
 		return nil, &collector.CollectorError{Message: "bin gone", ExitCode: 3}
 	}
@@ -197,8 +206,9 @@ func TestInstallActivateInitialRunNonFatalWarning(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	app := &App{
-		Stdout: &out,
-		Stderr: &errBuf,
+		Stdout:        &out,
+		Stderr:        &errBuf,
+		CollectEvents: eventsUnsupported,
 		Install: func(ctx context.Context, opts installer.InstallOptions) (*installer.InstallResult, error) {
 			return &installer.InstallResult{ConfigPath: opts.ConfigPath, Activated: opts.Activate}, nil
 		},
@@ -260,9 +270,10 @@ func TestAutoUpdateSkipsManagedTokscaleWhenCustomTokscaleBinConfigured(t *testin
 	updateCalled := false
 	var out, errBuf bytes.Buffer
 	app := &App{
-		Stdout: &out,
-		Stderr: &errBuf,
-		Now:    func() time.Time { return time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC) },
+		Stdout:        &out,
+		Stderr:        &errBuf,
+		Now:           func() time.Time { return time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC) },
+		CollectEvents: eventsUnsupported,
 		Collect: func(ctx context.Context, cfg *config.Config, opts collector.Options) (*collector.CollectResult, error) {
 			return &collector.CollectResult{
 				Document:        &mapper.TokscaleDocument{},

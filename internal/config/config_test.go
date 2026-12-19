@@ -30,6 +30,7 @@ func TestLoadValidConfig(t *testing.T) {
 		"tokscale_bin": "npx",
 		"tokscale_args": ["tokscale@latest", "graph"],
 		"lookback_days": 90,
+		"event_lookback_days": 5,
 		"request_timeout_seconds": 30,
 		"future_field": "ignored"
 	}`)
@@ -46,6 +47,12 @@ func TestLoadValidConfig(t *testing.T) {
 	}
 	if cfg.ReportURL() != "http://127.0.0.1:8765/api/usage/report" {
 		t.Errorf("ReportURL = %q", cfg.ReportURL())
+	}
+	if cfg.EventsURL() != "http://127.0.0.1:8765/api/usage/events" {
+		t.Errorf("EventsURL = %q", cfg.EventsURL())
+	}
+	if cfg.EventLookbackDays != 5 {
+		t.Errorf("EventLookbackDays = %d, want 5", cfg.EventLookbackDays)
 	}
 	if cfg.ResolvedManifestURL() != "http://127.0.0.1:8765/api/agent/manifest.json" {
 		t.Errorf("ResolvedManifestURL = %q", cfg.ResolvedManifestURL())
@@ -65,8 +72,8 @@ func TestLoadMinimalDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.LookbackDays != 90 || cfg.RequestTimeoutSeconds != 30 {
-		t.Errorf("unexpected defaults: lookback=%d timeout=%d", cfg.LookbackDays, cfg.RequestTimeoutSeconds)
+	if cfg.LookbackDays != 90 || cfg.RequestTimeoutSeconds != 30 || cfg.EventLookbackDays != 2 {
+		t.Errorf("unexpected defaults: lookback=%d event_lookback=%d timeout=%d", cfg.LookbackDays, cfg.EventLookbackDays, cfg.RequestTimeoutSeconds)
 	}
 	if !cfg.AutoUpdateEnabled() {
 		t.Errorf("expected default auto_update=true")
@@ -113,6 +120,10 @@ func TestLoadValidationErrorsExit2(t *testing.T) {
 		{"not_object", `[1,2,3]`, "object"},
 		{"bad_lookback_zero", `{"source_id":"a","insight_url":"http://x","lookback_days":0}`, "lookback_days"},
 		{"bad_lookback_float", `{"source_id":"a","insight_url":"http://x","lookback_days":1.5}`, "lookback_days"},
+		{"bad_event_lookback_zero", `{"source_id":"a","insight_url":"http://x","event_lookback_days":0}`, "event_lookback_days"},
+		{"bad_event_lookback_negative", `{"source_id":"a","insight_url":"http://x","event_lookback_days":-3}`, "event_lookback_days"},
+		{"bad_event_lookback_float", `{"source_id":"a","insight_url":"http://x","event_lookback_days":1.5}`, "event_lookback_days"},
+		{"bad_event_lookback_string", `{"source_id":"a","insight_url":"http://x","event_lookback_days":"2"}`, "event_lookback_days"},
 		{"bad_timeout", `{"source_id":"a","insight_url":"http://x","request_timeout_seconds":-1}`, "request_timeout_seconds"},
 		{"bad_tokscale_args", `{"source_id":"a","insight_url":"http://x","tokscale_args":[1,2]}`, "tokscale_args"},
 		{"bad_auto_update", `{"source_id":"a","insight_url":"http://x","auto_update":"yes"}`, "auto_update"},

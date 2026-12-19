@@ -347,3 +347,227 @@ func TestCollectFailsAndDoesNotRunTokscaleOnCorruptSettings(t *testing.T) {
 		t.Fatalf("corrupt settings.json must not be overwritten, got %q", string(after))
 	}
 }
+
+func TestResolveEventsInvocationArgs(t *testing.T) {
+	customBin := filepath.Join(t.TempDir(), "custom-tokscale")
+	makeExecFile(t, customBin)
+	managedDataDir := t.TempDir()
+	managedBin := filepath.Join(managedDataDir, "versions", "tokscale-0.6.0", "bin", "tokscale")
+	makeExecFile(t, managedBin)
+	if err := os.Symlink("versions/tokscale-0.6.0", filepath.Join(managedDataDir, "tokscale-current")); err != nil {
+		t.Fatal(err)
+	}
+	fakeNPX := filepath.Join(t.TempDir(), "npx")
+	makeExecFile(t, fakeNPX)
+
+	cases := []struct {
+		name     string
+		cfg      *config.Config
+		opts     Options
+		since    string
+		until    string
+		wantArgv []string
+		wantSrc  string
+	}{
+		{
+			name:     "managed_with_since_and_until",
+			cfg:      &config.Config{SourceID: "m", InsightURL: "http://x"},
+			opts:     Options{DataDir: managedDataDir, GOOS: "linux"},
+			since:    "2026-12-01",
+			until:    "2026-12-07",
+			wantArgv: []string{managedBin, "events", "--json", "--no-spinner", "--since", "2026-12-01", "--until", "2026-12-07"},
+			wantSrc:  "managed",
+		},
+		{
+			name:     "managed_without_until",
+			cfg:      &config.Config{SourceID: "m", InsightURL: "http://x"},
+			opts:     Options{DataDir: managedDataDir, GOOS: "linux"},
+			since:    "2026-12-01",
+			wantArgv: []string{managedBin, "events", "--json", "--no-spinner", "--since", "2026-12-01"},
+			wantSrc:  "managed",
+		},
+		{
+			name: "custom_bin_default_events_args",
+			cfg: &config.Config{
+				SourceID: "m", InsightURL: "http://x", TokscaleBin: customBin,
+			},
+			opts:     Options{DataDir: t.TempDir(), GOOS: "linux"},
+			since:    "2026-01-01",
+			until:    "2026-01-07",
+			wantArgv: []string{customBin, "events", "--json", "--no-spinner", "--since", "2026-01-01", "--until", "2026-01-07"},
+			wantSrc:  "custom",
+		},
+		{
+			name: "custom_bin_with_tokscale_args_prefix",
+			cfg: &config.Config{
+				SourceID: "m", InsightURL: "http://x", TokscaleBin: customBin,
+				TokscaleArgs: []string{"wrap", "--flag"}, HasTokscaleArgs: true,
+			},
+			opts:     Options{DataDir: t.TempDir(), GOOS: "linux"},
+			since:    "2026-01-01",
+			wantArgv: []string{customBin, "wrap", "--flag", "--since", "2026-01-01"},
+			wantSrc:  "custom",
+		},
+		{
+			name: "npx_fallback_events",
+			cfg: &config.Config{
+				SourceID: "m", InsightURL: "http://x", TokscaleBin: "npx",
+				TokscaleArgs: []string{"tokscale@latest", "graph"},
+			},
+			opts: Options{
+				DataDir: t.TempDir(), GOOS: "linux",
+				LookPath: func(name string) (string, error) {
+					if name == "npx" {
+						return fakeNPX, nil
+					}
+					return "", errors.New("not found")
+				},
+			},
+			since:    "2026-02-01",
+			until:    "2026-02-07",
+			wantArgv: []string{fakeNPX, "tokscale@latest", "events", "--json", "--no-spinner", "--since", "2026-02-01", "--until", "2026-02-07"},
+			wantSrc:  "npx",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			argv, src, _, err := ResolveEventsInvocation(tc.cfg, tc.since, tc.until, tc.opts)
+			if err != nil {
+				t.Fatalf("ResolveEventsInvocation: %v", err)
+			}
+			if src != tc.wantSrc {
+				t.Errorf("source = %q, want %q", src, tc.wantSrc)
+			}
+			if strings.Join(argv, "|") != strings.Join(tc.wantArgv, "|") {
+				t.Errorf("argv = %v, want %v", argv, tc.wantArgv)
+			}
+		})
+	}
+}
+
+func TestCollectEventsParsesJSONAndVersion(t *testing.T) {
+	dataDir := t.TempDir()
+	managedBin := filepath.Join(dataDir, "versions", "tokscale-4.27.0", "bin", "tokscale")
+	makeExecFile(t, managedBin)
+	if err := os.Symlink("versions/tokscale-4.27.0", filepath.Join(dataDir, "tokscale-current")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://x", EventLookbackDays: 2, DataDir: dataDir}
+
+	var seenArgv []string
+	res, err := CollectEvents(context.Background(), cfg, Options{
+		DataDir:           dataDir,
+		GOOS:              "linux",
+		TokscaleConfigDir: t.TempDir(),
+		Now:               time.Date(2026, 12, 19, 10, 0, 0, 0, time.FixedZone("UTC+8", 8*3600)),
+		Runner: func(ctx context.Context, argv, env []string) CommandResult {
+			seenArgv = append([]string(nil), argv...)
+			return CommandResult{Stdout: []byte(`{"events":[{"eventKey":"claude:sess:msg_1:req_1","timestamp":1797672797973,"date":"2026-12-19","client":"claude","model":"claude-opus-5-5","provider":"anthropic","sessionId":"sess","input":1004,"output":1204775,"cacheRead":96079021,"cacheWrite":2667838,"reasoning":0,"messageCount":1,"cost":57.91}],"processingTimeMs":152,"warnings":[]}`)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("CollectEvents: %v", err)
+	}
+	if res.Source != "managed" || res.TokscaleVersion != "4.27.0" {
+		t.Errorf("unexpected meta: %+v", res)
+	}
+	wantArgv := []string{managedBin, "events", "--json", "--no-spinner", "--since", "2026-12-17"}
+	if strings.Join(seenArgv, "|") != strings.Join(wantArgv, "|") {
+		t.Errorf("argv = %v, want %v", seenArgv, wantArgv)
+	}
+	if res.Document == nil || len(res.Document.Events) != 1 {
+		t.Fatalf("unexpected document: %+v", res.Document)
+	}
+	ev := res.Document.Events[0]
+	if ev.EventKey != "claude:sess:msg_1:req_1" || ev.Timestamp != 1797672797973 || ev.Date != "2026-12-19" ||
+		ev.Client != "claude" || ev.Model != "claude-opus-5-5" || ev.Provider != "anthropic" || ev.SessionID != "sess" ||
+		ev.Input != 1004 || ev.Output != 1204775 || ev.CacheRead != 96079021 || ev.CacheWrite != 2667838 ||
+		ev.Reasoning != 0 || ev.MessageCount != 1 || ev.Cost != 57.91 {
+		t.Errorf("unexpected event: %+v", ev)
+	}
+}
+
+func TestCollectEventsToleratesMissingWarningsAndEmptyEvents(t *testing.T) {
+	fakeBin := filepath.Join(t.TempDir(), "tokscale")
+	makeExecFile(t, fakeBin)
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://x", TokscaleBin: fakeBin}
+	for _, raw := range []string{`{"events":[]}`, `{"events":null,"warnings":null}`, `{"events":[]}`} {
+		res, err := CollectEvents(context.Background(), cfg, Options{
+			DataDir:           t.TempDir(),
+			GOOS:              runtime.GOOS,
+			TokscaleConfigDir: t.TempDir(),
+			Since:             "2000-01-01",
+			Runner: func(ctx context.Context, argv, env []string) CommandResult {
+				return CommandResult{Stdout: []byte(raw)}
+			},
+		})
+		if err != nil {
+			t.Fatalf("CollectEvents(%s): %v", raw, err)
+		}
+		if res.Document == nil || res.Document.Events == nil || len(res.Document.Events) != 0 {
+			t.Errorf("expected empty non-nil events for %s, got %+v", raw, res.Document)
+		}
+	}
+}
+
+func TestCollectEventsUnsupportedSubcommandDetection(t *testing.T) {
+	fakeBin := filepath.Join(t.TempDir(), "tokscale")
+	makeExecFile(t, fakeBin)
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://x", TokscaleBin: fakeBin, EventLookbackDays: 2}
+
+	cases := []struct {
+		name       string
+		stderr     string
+		exitCode   int
+		wantUnsupp bool
+	}{
+		{"clap_unrecognized", "error: unrecognized subcommand 'events'\n\nUsage: tokscale <COMMAND>\n", 2, true},
+		{"unexpected_argument", "error: unexpected argument 'events' found\n", 2, true},
+		{"unknown_subcommand", "error: unknown subcommand events", 1, true},
+		{"other_error", "error: database is locked", 1, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CollectEvents(context.Background(), cfg, Options{
+				DataDir:           t.TempDir(),
+				GOOS:              runtime.GOOS,
+				TokscaleConfigDir: t.TempDir(),
+				Runner: func(ctx context.Context, argv, env []string) CommandResult {
+					return CommandResult{ExitCode: tc.exitCode, Stderr: []byte(tc.stderr)}
+				},
+			})
+			if err == nil {
+				t.Fatalf("expected error")
+			}
+			if got := errors.Is(err, ErrEventsUnsupported); got != tc.wantUnsupp {
+				t.Fatalf("errors.Is(ErrEventsUnsupported) = %v, want %v (err=%v)", got, tc.wantUnsupp, err)
+			}
+			if !tc.wantUnsupp {
+				var ce *CollectorError
+				if !errors.As(err, &ce) || ce.ExitCode != 4 {
+					t.Fatalf("expected CollectorError exit 4, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCollectEventsInvalidJSONExit5(t *testing.T) {
+	fakeBin := filepath.Join(t.TempDir(), "tokscale")
+	makeExecFile(t, fakeBin)
+	cfg := &config.Config{SourceID: "m", InsightURL: "http://x", TokscaleBin: fakeBin}
+	_, err := CollectEvents(context.Background(), cfg, Options{
+		DataDir:           t.TempDir(),
+		GOOS:              runtime.GOOS,
+		TokscaleConfigDir: t.TempDir(),
+		Runner: func(ctx context.Context, argv, env []string) CommandResult {
+			return CommandResult{Stdout: []byte("not json")}
+		},
+	})
+	var ce *CollectorError
+	if !errors.As(err, &ce) || ce.ExitCode != 5 {
+		t.Fatalf("expected exit 5, got %v", err)
+	}
+}

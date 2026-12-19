@@ -17,6 +17,7 @@ type State struct {
 	LastError           *string `json:"last_error"`
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	PointsSentLast      int     `json:"points_sent_last"`
+	EventsSentLast      int     `json:"events_sent_last"`
 	PendingCount        int     `json:"pending_count"`
 
 	// Rollback & verification tracking for self-updates.

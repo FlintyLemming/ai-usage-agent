@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"time"
 
+	"github.com/FlintyLemming/ai-usage-agent/internal/collector"
 	"github.com/FlintyLemming/ai-usage-agent/internal/config"
 	"github.com/FlintyLemming/ai-usage-agent/internal/mapper"
 	"github.com/FlintyLemming/ai-usage-agent/internal/state"
@@ -18,13 +21,24 @@ import (
 // UploaderError represents an HTTP upload failure.
 // ExitCode 6 = unreachable/timeout, 7 = non-2xx HTTP response.
 type UploaderError struct {
-	Message  string
-	ExitCode int
+	Message    string
+	ExitCode   int
+	StatusCode int   // HTTP status for non-2xx responses; 0 for network errors
+	Cause      error // optional sentinel, e.g. ErrEventsEndpointNotFound
 }
 
 func (e *UploaderError) Error() string {
 	return e.Message
 }
+
+func (e *UploaderError) Unwrap() error {
+	return e.Cause
+}
+
+// ErrEventsEndpointNotFound is matched (via errors.Is) when the server does not
+// expose POST /api/usage/events (HTTP 404 or 405), so callers can fall back to
+// the legacy daily report path.
+var ErrEventsEndpointNotFound = errors.New("events endpoint not found")
 
 // AgentMeta carries agent/tokscale version and platform info attached to each upload.
 type AgentMeta struct {
@@ -203,4 +217,356 @@ func Upload(ctx context.Context, cfg *config.Config, points []mapper.Point, repo
 		PointsSent: len(points),
 		Update:     hint,
 	}, nil
+}
+
+// EventsPayload is the JSON body sent to POST /api/usage/events.
+type EventsPayload struct {
+	SourceID        string            `json:"source_id"`
+	Events          []collector.Event `json:"events"`
+	AgentVersion    string            `json:"agent_version,omitempty"`
+	TokscaleVersion string            `json:"tokscale_version,omitempty"`
+	AgentPlatform   string            `json:"agent_platform,omitempty"`
+	DryRun          bool              `json:"dry_run"`
+	BatchID         string            `json:"batch_id,omitempty"`
+}
+
+// EventsUploadOptions controls event upload behaviour.
+type EventsUploadOptions struct {
+	DryRun  bool
+	BatchID string
+}
+
+// DryRunModelDiff is one model line inside a dry-run date diff.
+type DryRunModelDiff struct {
+	ModelID    string  `json:"model_id"`
+	OldTotal   float64 `json:"old_total"`
+	NewTotal   float64 `json:"new_total"`
+	DeltaTotal float64 `json:"delta_total"`
+	Status     string  `json:"status"`
+}
+
+// DryRunDateDiff is one date's diff returned by a dry-run events request.
+type DryRunDateDiff struct {
+	Date       string            `json:"date"`
+	OldTotal   float64           `json:"old_total"`
+	NewTotal   float64           `json:"new_total"`
+	DeltaTotal float64           `json:"delta_total"`
+	Models     []DryRunModelDiff `json:"models"`
+}
+
+// DryRunSummary aggregates a dry-run diff across all dates/chunks.
+type DryRunSummary struct {
+	Dates        int     `json:"dates"`
+	DatesChanged int     `json:"dates_changed"`
+	OldTotal     float64 `json:"old_total"`
+	NewTotal     float64 `json:"new_total"`
+	DeltaTotal   float64 `json:"delta_total"`
+}
+
+// EventsUploadResult summarizes a (possibly chunked, possibly dry-run) events upload.
+type EventsUploadResult struct {
+	EventsSent int
+	Received   int
+	Inserted   int
+	Updated    int
+	Unchanged  int
+	Batches    int
+	Dates      []string
+	Update     *UpdateHint
+
+	DryRun        bool
+	DryRunDates   []DryRunDateDiff
+	DryRunSummary *DryRunSummary
+}
+
+type eventsResponse struct {
+	OK        bool            `json:"ok"`
+	DryRun    bool            `json:"dry_run"`
+	BatchID   string          `json:"batch_id"`
+	Received  int             `json:"received"`
+	Inserted  int             `json:"inserted"`
+	Updated   int             `json:"updated"`
+	Unchanged int             `json:"unchanged"`
+	Dates     json.RawMessage `json:"dates"`
+	Summary   *DryRunSummary  `json:"summary"`
+	Update    *UpdateHint     `json:"update"`
+}
+
+// MaxEventsPerBatch caps the number of events sent in a single POST.
+const MaxEventsPerBatch = 2000
+
+// MaxEventsBatchBytes caps the approximate JSON body size of a single POST.
+const MaxEventsBatchBytes = 2 * 1024 * 1024
+
+// BuildEventPayload constructs an EventsPayload ensuring Events is a non-nil JSON array.
+func BuildEventPayload(cfg *config.Config, events []collector.Event, opts EventsUploadOptions, meta AgentMeta) EventsPayload {
+	if events == nil {
+		events = []collector.Event{}
+	}
+	return EventsPayload{
+		SourceID:        cfg.SourceID,
+		Events:          events,
+		AgentVersion:    meta.AgentVersion,
+		TokscaleVersion: meta.TokscaleVersion,
+		AgentPlatform:   meta.AgentPlatform,
+		DryRun:          opts.DryRun,
+		BatchID:         opts.BatchID,
+	}
+}
+
+// ChunkEvents splits events into batches bounded by maxEvents count and approx JSON bytes.
+// Non-positive bounds fall back to MaxEventsPerBatch / MaxEventsBatchBytes. A single event
+// larger than maxBytes is still emitted as its own batch.
+func ChunkEvents(events []collector.Event, maxEvents, maxBytes int) [][]collector.Event {
+	if maxEvents <= 0 {
+		maxEvents = MaxEventsPerBatch
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxEventsBatchBytes
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	var chunks [][]collector.Event
+	var cur []collector.Event
+	curBytes := 0
+	for _, ev := range events {
+		evBytes := len(mustEventJSON(ev)) + 1 // + comma
+		if len(cur) > 0 && (len(cur) >= maxEvents || curBytes+evBytes > maxBytes) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curBytes = 0
+		}
+		cur = append(cur, ev)
+		curBytes += evBytes
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+func mustEventJSON(ev collector.Event) []byte {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
+}
+
+// UploadEvents posts events to <insight_url>/api/usage/events in sequential batches.
+// Events are not queued to pending.json: the endpoint is idempotent on (source_id, eventKey),
+// so a failed batch is simply re-sent on the next run. When DryRun is true, per-batch date
+// diffs are merged into one summary and no data is written by the server.
+func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Event, opts EventsUploadOptions, meta AgentMeta, poster Poster) (*EventsUploadResult, error) {
+	if meta.AgentVersion == "" {
+		meta.AgentVersion = version.Version
+	}
+	if meta.AgentPlatform == "" {
+		meta.AgentPlatform = version.Platform()
+	}
+	if poster == nil {
+		poster = defaultPoster
+	}
+
+	chunks := ChunkEvents(events, MaxEventsPerBatch, MaxEventsBatchBytes)
+	if len(chunks) == 0 {
+		// Still post one empty batch so the server can return an update hint.
+		chunks = [][]collector.Event{{}}
+	}
+
+	result := &EventsUploadResult{EventsSent: len(events), DryRun: opts.DryRun}
+	dateSet := make(map[string]struct{})
+	diffByDate := make(map[string]*DryRunDateDiff)
+	var hint *UpdateHint
+
+	for i, chunk := range chunks {
+		batchID := opts.BatchID
+		if batchID != "" && len(chunks) > 1 {
+			batchID = fmt.Sprintf("%s-%d", opts.BatchID, i+1)
+		}
+		payload := BuildEventPayload(cfg, chunk, EventsUploadOptions{DryRun: opts.DryRun, BatchID: batchID}, meta)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, &UploaderError{Message: fmt.Sprintf("marshal events payload: %v", err), ExitCode: 7}
+		}
+
+		respBody, err := postEventsRaw(ctx, cfg, body, meta, poster)
+		if err != nil {
+			return nil, err
+		}
+		result.Batches++
+
+		var parsed eventsResponse
+		if len(bytes.TrimSpace(respBody)) > 0 {
+			if err := json.Unmarshal(respBody, &parsed); err != nil && opts.DryRun {
+				return nil, &UploaderError{Message: fmt.Sprintf("parse events dry-run response: %v", err), ExitCode: 7}
+			}
+		}
+		if parsed.Update != nil && (parsed.Update.AgentVersion != "" || parsed.Update.TokscaleVersion != "" || parsed.Update.ManifestURL != "") {
+			hint = parsed.Update
+		}
+
+		if opts.DryRun {
+			var dates []DryRunDateDiff
+			if len(parsed.Dates) > 0 {
+				if err := json.Unmarshal(parsed.Dates, &dates); err != nil {
+					return nil, &UploaderError{Message: fmt.Sprintf("parse events dry-run dates: %v", err), ExitCode: 7}
+				}
+			}
+			for _, d := range dates {
+				mergeDryRunDate(diffByDate, d)
+			}
+			continue
+		}
+
+		result.Received += parsed.Received
+		result.Inserted += parsed.Inserted
+		result.Updated += parsed.Updated
+		result.Unchanged += parsed.Unchanged
+		if len(parsed.Dates) > 0 {
+			var chunkDates []string
+			if err := json.Unmarshal(parsed.Dates, &chunkDates); err == nil {
+				for _, d := range chunkDates {
+					dateSet[d] = struct{}{}
+				}
+			}
+		}
+	}
+
+	result.Update = hint
+	if opts.DryRun {
+		merged := MergeDryRunDateDiffs(diffByDateList(diffByDate))
+		result.DryRunDates = merged
+		summary := &DryRunSummary{Dates: len(merged)}
+		for _, d := range merged {
+			summary.OldTotal += d.OldTotal
+			summary.NewTotal += d.NewTotal
+			summary.DeltaTotal += d.DeltaTotal
+			if dryRunDateChanged(d) {
+				summary.DatesChanged++
+			}
+		}
+		result.DryRunSummary = summary
+	} else {
+		dates := make([]string, 0, len(dateSet))
+		for d := range dateSet {
+			dates = append(dates, d)
+		}
+		sort.Strings(dates)
+		result.Dates = dates
+	}
+	return result, nil
+}
+
+func postEventsRaw(ctx context.Context, cfg *config.Config, body []byte, meta AgentMeta, poster Poster) ([]byte, error) {
+	headers := BuildHeaders(cfg, meta)
+	timeout := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = time.Duration(config.DefaultRequestTimeoutSeconds) * time.Second
+	}
+	status, respBody, err := poster(ctx, cfg.EventsURL(), body, headers, timeout)
+	if err != nil {
+		return nil, &UploaderError{
+			Message:  fmt.Sprintf("insight unreachable: %v", err),
+			ExitCode: 6,
+		}
+	}
+	if status < 200 || status >= 300 {
+		ue := &UploaderError{
+			Message:    fmt.Sprintf("insight events endpoint returned HTTP %d", status),
+			ExitCode:   7,
+			StatusCode: status,
+		}
+		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+			ue.Cause = ErrEventsEndpointNotFound
+			ue.Message = fmt.Sprintf("insight events endpoint not found (HTTP %d)", status)
+		}
+		return nil, ue
+	}
+	return respBody, nil
+}
+
+// MergeDryRunDateDiffs merges per-date diff lists by date (summing totals and merging
+// models by model_id), returning dates sorted ascending with models sorted by id.
+func MergeDryRunDateDiffs(lists ...[]DryRunDateDiff) []DryRunDateDiff {
+	byDate := make(map[string]*DryRunDateDiff)
+	for _, list := range lists {
+		for _, d := range list {
+			mergeDryRunDate(byDate, d)
+		}
+	}
+	merged := make([]DryRunDateDiff, 0, len(byDate))
+	for _, d := range byDate {
+		sort.Slice(d.Models, func(i, j int) bool { return d.Models[i].ModelID < d.Models[j].ModelID })
+		merged = append(merged, *d)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Date < merged[j].Date })
+	return merged
+}
+
+// DryRunDateChanged reports whether a merged date diff contains any change.
+func DryRunDateChanged(d DryRunDateDiff) bool {
+	return dryRunDateChanged(d)
+}
+
+func diffByDateList(byDate map[string]*DryRunDateDiff) []DryRunDateDiff {
+	out := make([]DryRunDateDiff, 0, len(byDate))
+	for _, d := range byDate {
+		out = append(out, *d)
+	}
+	return out
+}
+
+func mergeDryRunDate(dst map[string]*DryRunDateDiff, d DryRunDateDiff) {
+	cur, ok := dst[d.Date]
+	if !ok {
+		cp := d
+		cp.Models = append([]DryRunModelDiff(nil), d.Models...)
+		dst[d.Date] = &cp
+		return
+	}
+	cur.OldTotal += d.OldTotal
+	cur.NewTotal += d.NewTotal
+	cur.DeltaTotal += d.DeltaTotal
+	idx := make(map[string]int, len(cur.Models))
+	for i, m := range cur.Models {
+		idx[m.ModelID] = i
+	}
+	for _, m := range d.Models {
+		if i, exists := idx[m.ModelID]; exists {
+			cur.Models[i].OldTotal += m.OldTotal
+			cur.Models[i].NewTotal += m.NewTotal
+			cur.Models[i].DeltaTotal += m.DeltaTotal
+			cur.Models[i].Status = modelDiffStatus(cur.Models[i].OldTotal, cur.Models[i].NewTotal)
+		} else {
+			idx[m.ModelID] = len(cur.Models)
+			cur.Models = append(cur.Models, m)
+		}
+	}
+}
+
+func modelDiffStatus(oldTotal, newTotal float64) string {
+	switch {
+	case oldTotal == newTotal:
+		return "unchanged"
+	case oldTotal == 0:
+		return "new"
+	case newTotal == 0:
+		return "removed"
+	default:
+		return "changed"
+	}
+}
+
+func dryRunDateChanged(d DryRunDateDiff) bool {
+	if d.OldTotal != d.NewTotal || d.DeltaTotal != 0 {
+		return true
+	}
+	for _, m := range d.Models {
+		if m.Status != "unchanged" {
+			return true
+		}
+	}
+	return false
 }

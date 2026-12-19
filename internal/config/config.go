@@ -15,6 +15,7 @@ import (
 
 const (
 	DefaultLookbackDays          = 90
+	DefaultEventLookbackDays     = 2
 	DefaultRequestTimeoutSeconds = 30
 )
 
@@ -45,6 +46,7 @@ type Config struct {
 	TokscaleBin           string   `json:"tokscale_bin,omitempty"`
 	TokscaleArgs          []string `json:"tokscale_args,omitempty"`
 	LookbackDays          int      `json:"lookback_days"`
+	EventLookbackDays     int      `json:"event_lookback_days,omitempty"`
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds"`
 	DataDir               string   `json:"data_dir,omitempty"`
 
@@ -55,6 +57,11 @@ type Config struct {
 // ReportURL returns <insight_url>/api/usage/report without double slashes.
 func (c *Config) ReportURL() string {
 	return strings.TrimRight(c.InsightURL, "/") + "/api/usage/report"
+}
+
+// EventsURL returns <insight_url>/api/usage/events without double slashes.
+func (c *Config) EventsURL() string {
+	return strings.TrimRight(c.InsightURL, "/") + "/api/usage/events"
 }
 
 // ResolvedManifestURL returns manifest_url if set, else <insight_url>/api/agent/manifest.json.
@@ -122,6 +129,10 @@ func Parse(raw []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	eventLookback, err := optionalPositiveInt(obj, "event_lookback_days", DefaultEventLookbackDays)
+	if err != nil {
+		return nil, err
+	}
 	timeout, err := optionalPositiveInt(obj, "request_timeout_seconds", DefaultRequestTimeoutSeconds)
 	if err != nil {
 		return nil, err
@@ -166,6 +177,7 @@ func Parse(raw []byte) (*Config, error) {
 		TokscaleBin:           tokscaleBin,
 		TokscaleArgs:          tokscaleArgs,
 		LookbackDays:          lookback,
+		EventLookbackDays:     eventLookback,
 		RequestTimeoutSeconds: timeout,
 		DataDir:               dataDir,
 		HasTokscaleArgs:       hasArgs,
@@ -315,6 +327,7 @@ func WriteTemplate(path, hostname string) error {
 		InsightURL:            "http://127.0.0.1:8765",
 		AutoUpdate:            BoolPtr(true),
 		LookbackDays:          DefaultLookbackDays,
+		EventLookbackDays:     DefaultEventLookbackDays,
 		RequestTimeoutSeconds: DefaultRequestTimeoutSeconds,
 	}
 	return Write(path, cfg)
