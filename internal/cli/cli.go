@@ -599,7 +599,13 @@ func (a *App) cmdBackfill(ctx context.Context, globalCfg string, args []string) 
 	}
 
 	if dryRun {
-		mergedDates = uploader.MergeDryRunDateDiffs(mergedDates)
+		// Backfill sub-ranges are date-disjoint, so every date appears at most once.
+		combinedDates, err := uploader.CombineDryRunDateDiffs(mergedDates)
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "dry-run error: %v\n", err)
+			return 7
+		}
+		mergedDates = combinedDates
 		var oldTotal, newTotal, deltaTotal float64
 		changed := 0
 		for _, d := range mergedDates {

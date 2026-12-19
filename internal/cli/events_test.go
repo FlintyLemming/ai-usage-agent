@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -682,5 +684,120 @@ printf '%s\n' '{"events":[{"eventKey":"claude:sess:msg_1:req_1","timestamp":1797
 	st := state.Read(filepath.Join(dir, "state", "ai-usage-reporter"))
 	if st.EventsSentLast != 1 || st.LastResult == nil || *st.LastResult != "ok" {
 		t.Fatalf("unexpected state: %+v", st)
+	}
+}
+
+func TestBackfillDryRunRealUploaderDoesNotDoubleCountSplitDate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	cfgPath := writeTestCfg(t, dir, `,"event_lookback_days":2`)
+
+	// 2026-12-19 carries 4500 events, which the legacy 2000-event chunker would split across
+	// 3 requests. The fake server mirrors ai-plan-insight's stateless dry-run preview: each
+	// request returns the whole-day diff for every date it touches.
+	events := make([]collector.Event, 0, 4500)
+	for i := 0; i < 4500; i++ {
+		ev := sampleEvent(i, "2026-12-19")
+		ev.EventKey = fmt.Sprintf("d19:%d", i)
+		ev.Input = 1000
+		events = append(events, ev)
+	}
+	legacy := map[string]float64{"2026-12-19": 1000000}
+	postCalls := 0
+	fakePoster := func(ctx context.Context, url string, body []byte, headers http.Header, timeout time.Duration) (int, []byte, error) {
+		postCalls++
+		var payload uploader.EventsPayload
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if !payload.DryRun {
+			t.Errorf("expected dry_run=true")
+		}
+		type modelDiff struct {
+			ModelID    string  `json:"model_id"`
+			OldTotal   float64 `json:"old_total"`
+			NewTotal   float64 `json:"new_total"`
+			DeltaTotal float64 `json:"delta_total"`
+			Status     string  `json:"status"`
+		}
+		type dateDiff struct {
+			Date       string      `json:"date"`
+			OldTotal   float64     `json:"old_total"`
+			NewTotal   float64     `json:"new_total"`
+			DeltaTotal float64     `json:"delta_total"`
+			Models     []modelDiff `json:"models"`
+		}
+		byDate := map[string]float64{}
+		for _, ev := range payload.Events {
+			byDate[ev.Date] += float64(ev.Input + ev.Output + ev.CacheRead + ev.CacheWrite + ev.Reasoning)
+		}
+		var dates []string
+		for d := range byDate {
+			dates = append(dates, d)
+		}
+		sort.Strings(dates)
+		var diffs []dateDiff
+		for _, d := range dates {
+			old, nw := legacy[d], byDate[d]
+			status := "changed"
+			if old == 0 {
+				status = "new"
+			}
+			diffs = append(diffs, dateDiff{
+				Date: d, OldTotal: old, NewTotal: nw, DeltaTotal: nw - old,
+				Models: []modelDiff{{ModelID: "claude-opus-5-5", OldTotal: old, NewTotal: nw, DeltaTotal: nw - old, Status: status}},
+			})
+		}
+		resp, _ := json.Marshal(map[string]any{"ok": true, "dry_run": true, "received": len(payload.Events), "dates": diffs})
+		return 200, resp, nil
+	}
+
+	app, out, errBuf, _, _ := backfillApp(t,
+		func(since, until string) []collector.Event { return events },
+		func(evs []collector.Event, opts uploader.EventsUploadOptions) (*uploader.EventsUploadResult, error) {
+			return uploader.UploadEvents(context.Background(), &config.Config{SourceID: "mac", InsightURL: "http://127.0.0.1:8765", RequestTimeoutSeconds: 30}, evs, opts, uploader.AgentMeta{}, fakePoster)
+		})
+
+	code := app.Run(context.Background(), []string{"backfill", "--config", cfgPath, "--since", "2026-12-19", "--until", "2026-12-19", "--dry-run"})
+	if code != 0 {
+		t.Fatalf("exit %d (stderr=%s)", code, errBuf.String())
+	}
+	// One date -> one whole-day request, even with 4500 events.
+	if postCalls != 1 {
+		t.Fatalf("expected 1 whole-day dry-run POST, got %d", postCalls)
+	}
+	// old_total is the legacy day total exactly once (not 2x or 3x from chunking), and
+	// new_total is the sum of all 4500 events' tokens for the day.
+	perEvent := 1000.0 + 200 + 300 + 400
+	newTotal := 4500 * perEvent
+	wantSummary := fmt.Sprintf("dry-run summary: dates=1 dates_changed=1 old_total=1000000.000000 new_total=%.6f delta_total=%.6f", newTotal, newTotal-1000000)
+	if !strings.Contains(out.String(), wantSummary) {
+		t.Errorf("dry-run stdout missing %q:\n%s", wantSummary, out.String())
+	}
+}
+
+func TestBackfillDryRunRejectsDuplicateDatesAcrossChunks(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	cfgPath := writeTestCfg(t, dir, `,"event_lookback_days":2`)
+
+	app, _, errBuf, _, _ := backfillApp(t,
+		func(since, until string) []collector.Event { return []collector.Event{sampleEvent(0, "2026-12-02")} },
+		func(events []collector.Event, opts uploader.EventsUploadOptions) (*uploader.EventsUploadResult, error) {
+			// Both backfill sub-ranges report the same date: summing whole-day previews would
+			// double count, so cmdBackfill must fail loudly.
+			return &uploader.EventsUploadResult{
+				DryRun:      true,
+				DryRunDates: []uploader.DryRunDateDiff{{Date: "2026-12-02", OldTotal: 10, NewTotal: 12, DeltaTotal: 2}},
+			}, nil
+		})
+	code := app.Run(context.Background(), []string{"backfill", "--config", cfgPath, "--since", "2026-11-20", "--until", "2026-12-03", "--chunk-days", "7", "--dry-run"})
+	if code != 7 {
+		t.Fatalf("exit %d, want 7 (stderr=%s)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "duplicate dry-run date") {
+		t.Errorf("stderr missing duplicate-date message: %q", errBuf.String())
 	}
 }

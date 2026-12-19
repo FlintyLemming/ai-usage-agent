@@ -93,7 +93,7 @@ ai-usage-reporter uninstall [--purge]
 ### 事件上报与回填
 
 - `run` 每次以 `events --json --since <今天 UTC+8 - event_lookback_days>`（`event_lookback_days` 默认 `2`，校验 >= 1）导出逐条消息事件并 POST 到 `<insight_url>/api/usage/events`，按 2000 条或约 2 MB 自动分批；服务端按 `(source_id, eventKey)` 幂等，因此不使用 `pending.json` 重试队列，失败后下次运行重发即可。
-- `backfill` 用于把本机全部历史一次性回填到事件库：按 `--chunk-days`（默认 7）逐段调用 `events --since/--until` 并上传。`--dry-run` 输出各日期与模型的 old/new 差异摘要且不写入（同时给出 `--yes` 时 `--dry-run` 优先）；真实写入必须显式 `--yes`（或在交互终端确认），且不改动 `state.json` / 更新状态。
+- `backfill` 用于把本机全部历史一次性回填到事件库：按 `--chunk-days`（默认 7）逐段调用 `events --since/--until` 并上传。`--dry-run` 输出各日期与模型的 old/new 差异摘要且不写入（同时给出 `--yes` 时 `--dry-run` 优先）；真实写入必须显式 `--yes`（或在交互终端确认），且不改动 `state.json` / 更新状态。dry-run 请求按 UTC+8 日期整日分片（单个日期无论事件数多少都只在一个请求中预览），避免服务端无状态整日预览被重复累加。
 
 ### 自更新与回滚
 

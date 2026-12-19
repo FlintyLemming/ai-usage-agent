@@ -346,6 +346,57 @@ func ChunkEvents(events []collector.Event, maxEvents, maxBytes int) [][]collecto
 	return chunks
 }
 
+// ChunkEventsByDate groups events by their UTC+8 calendar date (Event.Date) and packs whole
+// dates into batches without ever splitting one date across batches. Dates are emitted in
+// ascending order and the input order is preserved within each date. Bounds are applied only
+// between dates: a single date whose events exceed maxEvents or maxBytes is still emitted as
+// one batch. This is required for dry-run previews, where the server is stateless and returns
+// a whole-day diff for every date touched by a request, so splitting a date across requests
+// would report that day's legacy total once per request. Non-positive bounds fall back to
+// MaxEventsPerBatch / MaxEventsBatchBytes. Empty input returns nil.
+func ChunkEventsByDate(events []collector.Event, maxEvents, maxBytes int) [][]collector.Event {
+	if maxEvents <= 0 {
+		maxEvents = MaxEventsPerBatch
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxEventsBatchBytes
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	byDate := make(map[string][]collector.Event)
+	for _, ev := range events {
+		byDate[ev.Date] = append(byDate[ev.Date], ev)
+	}
+	dates := make([]string, 0, len(byDate))
+	for d := range byDate {
+		dates = append(dates, d)
+	}
+	sort.Strings(dates)
+
+	var chunks [][]collector.Event
+	var cur []collector.Event
+	curBytes := 0
+	for _, date := range dates {
+		group := byDate[date]
+		groupBytes := 0
+		for _, ev := range group {
+			groupBytes += len(mustEventJSON(ev)) + 1
+		}
+		if len(cur) > 0 && (len(cur)+len(group) > maxEvents || curBytes+groupBytes > maxBytes) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curBytes = 0
+		}
+		cur = append(cur, group...)
+		curBytes += groupBytes
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
 func mustEventJSON(ev collector.Event) []byte {
 	b, err := json.Marshal(ev)
 	if err != nil {
@@ -356,8 +407,10 @@ func mustEventJSON(ev collector.Event) []byte {
 
 // UploadEvents posts events to <insight_url>/api/usage/events in sequential batches.
 // Events are not queued to pending.json: the endpoint is idempotent on (source_id, eventKey),
-// so a failed batch is simply re-sent on the next run. When DryRun is true, per-batch date
-// diffs are merged into one summary and no data is written by the server.
+// so a failed batch is simply re-sent on the next run. Non-dry-run uploads are chunked by
+// count/bytes with ChunkEvents. When DryRun is true, batches are cut on date boundaries with
+// ChunkEventsByDate so every date is previewed whole in exactly one request; per-date diffs
+// are combined (never summed across requests for the same date) and no data is written.
 func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Event, opts EventsUploadOptions, meta AgentMeta, poster Poster) (*EventsUploadResult, error) {
 	if meta.AgentVersion == "" {
 		meta.AgentVersion = version.Version
@@ -369,7 +422,14 @@ func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Ev
 		poster = defaultPoster
 	}
 
-	chunks := ChunkEvents(events, MaxEventsPerBatch, MaxEventsBatchBytes)
+	var chunks [][]collector.Event
+	if opts.DryRun {
+		// The server's dry-run preview is stateless and whole-day per touched date, so a
+		// date must never be split across requests.
+		chunks = ChunkEventsByDate(events, MaxEventsPerBatch, MaxEventsBatchBytes)
+	} else {
+		chunks = ChunkEvents(events, MaxEventsPerBatch, MaxEventsBatchBytes)
+	}
 	if len(chunks) == 0 {
 		// Still post one empty batch so the server can return an update hint.
 		chunks = [][]collector.Event{{}}
@@ -377,7 +437,7 @@ func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Ev
 
 	result := &EventsUploadResult{EventsSent: len(events), DryRun: opts.DryRun}
 	dateSet := make(map[string]struct{})
-	diffByDate := make(map[string]*DryRunDateDiff)
+	var dryRunDiffs []DryRunDateDiff
 	var hint *UpdateHint
 
 	for i, chunk := range chunks {
@@ -408,15 +468,14 @@ func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Ev
 		}
 
 		if opts.DryRun {
+			result.Received += parsed.Received
 			var dates []DryRunDateDiff
 			if len(parsed.Dates) > 0 {
 				if err := json.Unmarshal(parsed.Dates, &dates); err != nil {
 					return nil, &UploaderError{Message: fmt.Sprintf("parse events dry-run dates: %v", err), ExitCode: 7}
 				}
 			}
-			for _, d := range dates {
-				mergeDryRunDate(diffByDate, d)
-			}
+			dryRunDiffs = append(dryRunDiffs, dates...)
 			continue
 		}
 
@@ -436,10 +495,13 @@ func UploadEvents(ctx context.Context, cfg *config.Config, events []collector.Ev
 
 	result.Update = hint
 	if opts.DryRun {
-		merged := MergeDryRunDateDiffs(diffByDateList(diffByDate))
-		result.DryRunDates = merged
-		summary := &DryRunSummary{Dates: len(merged)}
-		for _, d := range merged {
+		combined, err := CombineDryRunDateDiffs(dryRunDiffs)
+		if err != nil {
+			return nil, &UploaderError{Message: fmt.Sprintf("merge events dry-run dates: %v", err), ExitCode: 7}
+		}
+		result.DryRunDates = combined
+		summary := &DryRunSummary{Dates: len(combined)}
+		for _, d := range combined {
 			summary.OldTotal += d.OldTotal
 			summary.NewTotal += d.NewTotal
 			summary.DeltaTotal += d.DeltaTotal
@@ -487,76 +549,39 @@ func postEventsRaw(ctx context.Context, cfg *config.Config, body []byte, meta Ag
 	return respBody, nil
 }
 
-// MergeDryRunDateDiffs merges per-date diff lists by date (summing totals and merging
-// models by model_id), returning dates sorted ascending with models sorted by id.
-func MergeDryRunDateDiffs(lists ...[]DryRunDateDiff) []DryRunDateDiff {
-	byDate := make(map[string]*DryRunDateDiff)
+// CombineDryRunDateDiffs combines whole-day per-date diffs from date-disjoint dry-run
+// requests, returning dates sorted ascending with models sorted by model_id.
+//
+// Contract: every input diff must be a complete whole-day diff for its date, and each date
+// may appear at most once across all lists. Dry-run requests are sent with complete days
+// (see ChunkEventsByDate) and the server's preview is stateless: it returns the whole-day
+// old/new totals for every date touched by a request. Adding two diffs for the same date
+// would therefore count that day's legacy total (and new total) more than once, so duplicate
+// dates are rejected with an error rather than summed.
+func CombineDryRunDateDiffs(lists ...[]DryRunDateDiff) ([]DryRunDateDiff, error) {
+	byDate := make(map[string]DryRunDateDiff)
 	for _, list := range lists {
 		for _, d := range list {
-			mergeDryRunDate(byDate, d)
+			if _, dup := byDate[d.Date]; dup {
+				return nil, fmt.Errorf("duplicate dry-run date %q across requests; refusing to sum whole-day diffs", d.Date)
+			}
+			cp := d
+			cp.Models = append([]DryRunModelDiff(nil), d.Models...)
+			sort.Slice(cp.Models, func(i, j int) bool { return cp.Models[i].ModelID < cp.Models[j].ModelID })
+			byDate[d.Date] = cp
 		}
 	}
-	merged := make([]DryRunDateDiff, 0, len(byDate))
+	combined := make([]DryRunDateDiff, 0, len(byDate))
 	for _, d := range byDate {
-		sort.Slice(d.Models, func(i, j int) bool { return d.Models[i].ModelID < d.Models[j].ModelID })
-		merged = append(merged, *d)
+		combined = append(combined, d)
 	}
-	sort.Slice(merged, func(i, j int) bool { return merged[i].Date < merged[j].Date })
-	return merged
+	sort.Slice(combined, func(i, j int) bool { return combined[i].Date < combined[j].Date })
+	return combined, nil
 }
 
-// DryRunDateChanged reports whether a merged date diff contains any change.
+// DryRunDateChanged reports whether a combined date diff contains any change.
 func DryRunDateChanged(d DryRunDateDiff) bool {
 	return dryRunDateChanged(d)
-}
-
-func diffByDateList(byDate map[string]*DryRunDateDiff) []DryRunDateDiff {
-	out := make([]DryRunDateDiff, 0, len(byDate))
-	for _, d := range byDate {
-		out = append(out, *d)
-	}
-	return out
-}
-
-func mergeDryRunDate(dst map[string]*DryRunDateDiff, d DryRunDateDiff) {
-	cur, ok := dst[d.Date]
-	if !ok {
-		cp := d
-		cp.Models = append([]DryRunModelDiff(nil), d.Models...)
-		dst[d.Date] = &cp
-		return
-	}
-	cur.OldTotal += d.OldTotal
-	cur.NewTotal += d.NewTotal
-	cur.DeltaTotal += d.DeltaTotal
-	idx := make(map[string]int, len(cur.Models))
-	for i, m := range cur.Models {
-		idx[m.ModelID] = i
-	}
-	for _, m := range d.Models {
-		if i, exists := idx[m.ModelID]; exists {
-			cur.Models[i].OldTotal += m.OldTotal
-			cur.Models[i].NewTotal += m.NewTotal
-			cur.Models[i].DeltaTotal += m.DeltaTotal
-			cur.Models[i].Status = modelDiffStatus(cur.Models[i].OldTotal, cur.Models[i].NewTotal)
-		} else {
-			idx[m.ModelID] = len(cur.Models)
-			cur.Models = append(cur.Models, m)
-		}
-	}
-}
-
-func modelDiffStatus(oldTotal, newTotal float64) string {
-	switch {
-	case oldTotal == newTotal:
-		return "unchanged"
-	case oldTotal == 0:
-		return "new"
-	case newTotal == 0:
-		return "removed"
-	default:
-		return "changed"
-	}
 }
 
 func dryRunDateChanged(d DryRunDateDiff) bool {
